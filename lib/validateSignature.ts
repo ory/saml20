@@ -130,6 +130,34 @@ const childElements = (node: Node, localName: string): Element[] => {
   return matches;
 };
 
+const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
+
+// The ML-DSA context carried in SignedInfo/SignatureMethod/SignatureContext
+// (draft-eastlake-rfc9231bis-xmlsec-uris, section 3.3.15), or undefined for
+// the empty context.
+const signatureContext = (signature: Node): Buffer | undefined => {
+  const contexts = childElements(signature, 'SignedInfo')
+    .flatMap((signedInfo) => childElements(signedInfo, 'SignatureMethod'))
+    .flatMap((method) => childElements(method, 'SignatureContext'));
+  if (contexts.length === 0) {
+    return undefined;
+  }
+  if (contexts.length > 1) {
+    throw new Error('invalid signature: more than one SignatureContext');
+  }
+  const encoded = (contexts[0].textContent ?? '').replace(/\s/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new Error('invalid signature: SignatureContext is not valid base64');
+  }
+  const context = Buffer.from(encoded, 'base64');
+  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+    throw new Error(
+      `invalid signature: SignatureContext is longer than ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`
+    );
+  }
+  return context.length > 0 ? context : undefined;
+};
+
 // Count the Reference children of the signature's SignedInfo children by
 // walking the DOM. Equivalent to the XPath
 // "./*[local-name(.)='SignedInfo']/*[local-name(.)='Reference']", but linear:
@@ -193,7 +221,7 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
-  registerAlgorithms(signed);
+  registerAlgorithms(signed, { context: signatureContext(signature) });
   applyAlgorithmAllowlists(signed, options);
 
   assertBoundedReferences(signature, options);

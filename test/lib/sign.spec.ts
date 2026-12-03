@@ -329,6 +329,77 @@ describe('sign.ts algorithm choice', function () {
       signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384',
       digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
     });
+    assert.deepStrictEqual(signingAlgorithmFor(asset('mldsa65Key.pem')), {
+      signatureAlgorithm: 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
+    });
+  });
+
+  const mlDsaCases = [
+    { parameterSet: '44', digest: 'xmlenc#sha256', signatureLength: 2420 },
+    { parameterSet: '65', digest: 'xmldsig-more#sha384', signatureLength: 3309 },
+    { parameterSet: '87', digest: 'xmlenc#sha512', signatureLength: 4627 },
+  ];
+
+  for (const { parameterSet, digest, signatureLength } of mlDsaCases) {
+    describe(`ML-DSA-${parameterSet}`, function () {
+      const key = asset(`mldsa${parameterSet}Key.pem`);
+      const cert = asset(`mldsa${parameterSet}Cert.crt`);
+
+      it('uses the ML-DSA signature method and a matching digest', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert(
+          signed.includes(
+            `<SignatureMethod Algorithm="http://www.w3.org/2026/08/xmldsig-more#ml-dsa-${parameterSet}"/>`
+          )
+        );
+        assert(signed.includes(`<DigestMethod Algorithm="http://www.w3.org/2001/04/${digest}"/>`));
+      });
+
+      it('writes the fixed-length FIPS 204 signature', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        const value = /<SignatureValue>([^<]+)<\/SignatureValue>/.exec(signed)![1];
+        assert.strictEqual(Buffer.from(value, 'base64').length, signatureLength);
+      });
+
+      it('verifies against the signing certificate and its thumbprint', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert(validateSignature(signed, cert, null));
+        assert(validateSignature(signed, null, thumbprint(stripCertHeaderAndFooter(cert))));
+      });
+
+      it('does not verify after the signed content changes', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert.throws(() => validateSignature(signed.replace('>me<', '>you<'), cert, null), {
+          message: 'invalid signature: the signature does not verify',
+        });
+      });
+    });
+  }
+
+  it('does not verify an ML-DSA signature against a certificate of another parameter set', function () {
+    const signed = sign(validXml, asset('mldsa65Key.pem'), asset('mldsa65Cert.crt'), assertionXPath);
+    assert.throws(() => validateSignature(signed, asset('mldsa44Cert.crt'), null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('does not verify an ML-DSA-labelled signature with an RSA certificate', function () {
+    const sig = new SignedXml({
+      privateKey: asset('testIdpKey.pem'),
+      signatureAlgorithm: 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65',
+      canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+    });
+    registerAlgorithms(sig);
+    sig.addReference({
+      xpath: assertionXPath,
+      transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+    });
+    sig.computeSignature(validXml);
+    assert.throws(() => validateSignature(sig.getSignedXml(), asset('testIdpCert.crt'), null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
   });
 
   it('refuses a key type it cannot sign XML with', function () {

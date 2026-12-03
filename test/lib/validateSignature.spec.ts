@@ -803,3 +803,49 @@ describe('validateSignature.ts - thumbprint uses the KeyInfo of the signature be
     );
   });
 });
+
+describe('validateSignature.ts - ML-DSA documents from another implementation', function () {
+  const cert = fs.readFileSync('./test/assets/certificates/mldsa65Cert.crt').toString();
+  const plain = fs.readFileSync('./test/assets/mldsa65-signed-by-cryptography.xml').toString();
+  const withContext = fs.readFileSync('./test/assets/mldsa65-signed-with-context.xml').toString();
+  const context = Buffer.from('saml20 test context').toString('base64');
+
+  it('verifies a signature with no SignatureContext', function () {
+    assert(validateSignature(plain, cert, null));
+  });
+
+  it('verifies a signature made with the context its SignatureContext names', function () {
+    assert(validateSignature(withContext, cert, null));
+  });
+
+  it('does not verify when the SignatureContext names another context', function () {
+    const other = withContext.replace(context, Buffer.from('another context').toString('base64'));
+    assert.throws(() => validateSignature(other, cert, null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('rejects a SignatureContext longer than 255 octets', function () {
+    const long = withContext.replace(context, Buffer.alloc(256, 'a').toString('base64'));
+    assert.throws(() => validateSignature(long, cert, null), {
+      message: 'invalid signature: SignatureContext is longer than 255 octets',
+    });
+  });
+
+  it('rejects a SignatureContext that is not base64', function () {
+    const invalid = withContext.replace(context, 'not base64!');
+    assert.throws(() => validateSignature(invalid, cert, null), {
+      message: 'invalid signature: SignatureContext is not valid base64',
+    });
+  });
+
+  it('rejects more than one SignatureContext', function () {
+    const twice = withContext.replace(
+      '</SignatureMethod>',
+      `<SignatureContext>${context}</SignatureContext></SignatureMethod>`
+    );
+    assert.throws(() => validateSignature(twice, cert, null), {
+      message: 'invalid signature: more than one SignatureContext',
+    });
+  });
+});
