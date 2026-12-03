@@ -3,6 +3,7 @@ import { select } from 'xpath';
 import { parseFromString, thumbprint } from './utils';
 import { certToPEM } from './cert';
 import { XMLDSIG_NS } from './constants';
+import { registerAlgorithms } from './algorithms';
 
 /**
  * Optional constraints applied while verifying an XML signature.
@@ -192,6 +193,7 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
+  registerAlgorithms(signed);
   applyAlgorithmAllowlists(signed, options);
 
   assertBoundedReferences(signature, options);

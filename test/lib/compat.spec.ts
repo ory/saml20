@@ -32,6 +32,7 @@ const api = [
   'samlRequestDecodeError',
   'samlRequestTooLargeError',
   'sign',
+  'signingAlgorithmFor',
   'stripCertHeaderAndFooter',
   'validate',
   'validateSignature',

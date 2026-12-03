@@ -4,6 +4,8 @@ import { sign } from '../../lib/sign';
 import { validateSignature } from '../../lib/validateSignature';
 import { stripCertHeaderAndFooter } from '../../lib/cert';
 import { thumbprint } from '../../lib/utils';
+import { registerAlgorithms, signingAlgorithmFor } from '../../lib/algorithms';
+import { SignedXml } from 'xml-crypto';
 import fs from 'fs';
 
 const validXml =
@@ -56,6 +58,136 @@ describe('sign.ts output', function () {
     const signed = sign(validXml, key, cert, assertionXPath);
     assert.throws(() => validateSignature(signed.replace('>me<', '>you<'), cert, null), {
       message: 'invalid signature: the signature does not verify',
+    });
+  });
+});
+
+describe('sign.ts algorithm choice', function () {
+  const assertionXPath = '/*[local-name(.)="Assertion"]';
+  const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+
+  const ecdsaCases = [
+    { curve: 'P-256', file: 'ecdsaP256', hash: 'sha256', digest: 'xmlenc#sha256', rsLength: 64 },
+    { curve: 'P-384', file: 'ecdsaP384', hash: 'sha384', digest: 'xmldsig-more#sha384', rsLength: 96 },
+    { curve: 'P-521', file: 'ecdsaP521', hash: 'sha512', digest: 'xmlenc#sha512', rsLength: 132 },
+  ];
+
+  for (const { curve, file, hash, digest, rsLength } of ecdsaCases) {
+    describe(`ECDSA ${curve}`, function () {
+      const key = asset(`${file}Key.pem`);
+      const cert = asset(`${file}Cert.crt`);
+
+      it(`uses ECDSA-${hash.toUpperCase()} with a matching digest`, function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert(
+          signed.includes(
+            `<SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-${hash}"/>`
+          )
+        );
+        assert(signed.includes(`<DigestMethod Algorithm="http://www.w3.org/2001/04/${digest}"/>`));
+      });
+
+      it('writes the signature as r || s, not DER', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        const value = /<SignatureValue>([^<]+)<\/SignatureValue>/.exec(signed)![1];
+        assert.strictEqual(Buffer.from(value, 'base64').length, rsLength);
+      });
+
+      it('verifies against the signing certificate and its thumbprint', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert(validateSignature(signed, cert, null));
+        assert(validateSignature(signed, null, thumbprint(stripCertHeaderAndFooter(cert))));
+      });
+
+      it('does not verify after the signed content changes', function () {
+        const signed = sign(validXml, key, cert, assertionXPath);
+        assert.throws(() => validateSignature(signed.replace('>me<', '>you<'), cert, null), {
+          message: 'invalid signature: the signature does not verify',
+        });
+      });
+    });
+  }
+
+  it('does not verify an ECDSA signature against another certificate', function () {
+    const signed = sign(validXml, asset('ecdsaP384Key.pem'), asset('ecdsaP384Cert.crt'), assertionXPath);
+    assert.throws(() => validateSignature(signed, asset('ecdsaP256Cert.crt'), null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('does not verify an ECDSA-labelled signature with an RSA certificate', function () {
+    const cert = asset('testIdpCert.crt');
+    const sig = new SignedXml({
+      privateKey: asset('testIdpKey.pem'),
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256',
+      canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+    });
+    registerAlgorithms(sig);
+    sig.addReference({
+      xpath: assertionXPath,
+      transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+    });
+    sig.computeSignature(validXml);
+    assert.throws(() => validateSignature(sig.getSignedXml(), cert, null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('rejects ECDSA when the allowlist names only RSA', function () {
+    const cert = asset('ecdsaP256Cert.crt');
+    const signed = sign(validXml, asset('ecdsaP256Key.pem'), cert, assertionXPath);
+    assert.throws(
+      () =>
+        validateSignature(signed, cert, null, {
+          allowedSignatureAlgorithms: ['http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'],
+        }),
+      { message: /signature algorithm '.*ecdsa-sha256' is not allowed/ }
+    );
+  });
+
+  it('accepts a SHA-384 digest only when the allowlist names it', function () {
+    const cert = asset('ecdsaP384Cert.crt');
+    const signed = sign(validXml, asset('ecdsaP384Key.pem'), cert, assertionXPath);
+    const allowedSignatureAlgorithms = ['http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384'];
+    assert(
+      validateSignature(signed, cert, null, {
+        allowedSignatureAlgorithms,
+        allowedHashAlgorithms: ['http://www.w3.org/2001/04/xmldsig-more#sha384'],
+      })
+    );
+    assert.throws(
+      () =>
+        validateSignature(signed, cert, null, {
+          allowedSignatureAlgorithms,
+          allowedHashAlgorithms: ['http://www.w3.org/2001/04/xmlenc#sha256'],
+        }),
+      { message: /digest algorithm '.*sha384' is not allowed/ }
+    );
+  });
+
+  it('reports the algorithm for a key, for signing outside XML', function () {
+    assert.deepStrictEqual(signingAlgorithmFor(signingKey), {
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      digest: 'sha256',
+    });
+    assert.deepStrictEqual(signingAlgorithmFor(asset('ecdsaP384Key.pem')), {
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
+      digest: 'sha384',
+    });
+  });
+
+  it('refuses a key type it cannot sign XML with', function () {
+    assert.throws(() => sign(validXml, asset('ed25519Key.pem'), publicKey, assertionXPath), {
+      message: "Unsupported signing key type 'ed25519'",
+    });
+  });
+
+  it('refuses an EC key on another curve', function () {
+    assert.throws(() => sign(validXml, asset('ecdsaSecp256k1Key.pem'), publicKey, assertionXPath), {
+      message: "Unsupported signing key: EC curve 'secp256k1' is not one of P-256, P-384 or P-521",
     });
   });
 });
