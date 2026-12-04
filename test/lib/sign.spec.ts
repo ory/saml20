@@ -300,6 +300,7 @@ describe('sign.ts algorithm choice', function () {
       { name: 'RSA-PSS', key: 'rsaPssKey.pem', cert: 'rsaPssCert.crt' },
       { name: 'ECDSA P-256', key: 'ecdsaP256Key.pem', cert: 'ecdsaP256Cert.crt', rsLength: 64 },
       { name: 'ECDSA P-384', key: 'ecdsaP384Key.pem', cert: 'ecdsaP384Cert.crt', rsLength: 96 },
+      { name: 'ML-DSA-65', key: 'mldsa65Key.pem', cert: 'mldsa65Cert.crt' },
     ];
 
     for (const { name, key, cert, rsLength } of cases) {
