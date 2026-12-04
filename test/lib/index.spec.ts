@@ -34,6 +34,7 @@ describe('exported types', function () {
       recipient: 'https://sp.example.com/acs',
       allowedSignatureAlgorithms: ['http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'],
       maxSignatureReferences: 1,
+      signatureContext: 'application context',
       assertionReplayValidator: async (info: AssertionReplayInfo) => {
         const used = seen.has(info.assertionId ?? '');
         seen.add(info.assertionId ?? '');

@@ -24,7 +24,8 @@ const DIGEST_LENGTHS: Record<Digest, number> = { sha256: 32, sha384: 48, sha512:
 const isDigest = (hash: string): hash is Digest => hash in DIGEST_LENGTHS;
 
 // draft-eastlake-rfc9231bis-xmlsec-uris, section 3.3.15.
-const ML_DSA_NAMESPACE = 'http://www.w3.org/2026/08/xmldsig-more#';
+const XMLDSIG_MORE_2026_NS = 'http://www.w3.org/2026/08/xmldsig-more#';
+const ML_DSA_NAMESPACE = XMLDSIG_MORE_2026_NS;
 const ML_DSA_PARAMETER_SETS = ['ml-dsa-44', 'ml-dsa-65', 'ml-dsa-87'] as const;
 type MlDsaParameterSet = (typeof ML_DSA_PARAMETER_SETS)[number];
 
@@ -47,6 +48,12 @@ const ML_DSA_DIGEST: Record<MlDsaParameterSet, Digest> = {
   'ml-dsa-65': 'sha384',
   'ml-dsa-87': 'sha512',
 };
+
+// The implemented algorithms that take a context, which the draft (section
+// 3.3.17) lets a SignatureContext accompany.
+const SIGNATURE_CONTEXT_ALGORITHMS: readonly string[] = ML_DSA_PARAMETER_SETS.map(
+  (parameterSet) => ML_DSA_NAMESPACE + parameterSet
+);
 
 const isMlDsa = (type: string | undefined): type is MlDsaParameterSet =>
   (ML_DSA_PARAMETER_SETS as readonly string[]).includes(type ?? '');
@@ -324,4 +331,13 @@ const signDetached = (
   return { signatureAlgorithm, signature: algorithm.getSignature(Buffer.from(data), pem) };
 };
 
-export { signingAlgorithmFor, signDetached, registerAlgorithms, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512 };
+export {
+  signingAlgorithmFor,
+  signDetached,
+  registerAlgorithms,
+  SIGNATURE_CONTEXT_ALGORITHMS,
+  XMLDSIG_MORE_2026_NS,
+  ECDSA_SHA256,
+  ECDSA_SHA384,
+  ECDSA_SHA512,
+};

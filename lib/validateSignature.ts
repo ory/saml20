@@ -3,7 +3,7 @@ import { select } from 'xpath';
 import { parseFromString, thumbprint } from './utils';
 import { certToPEM } from './cert';
 import { XMLDSIG_NS } from './constants';
-import { registerAlgorithms } from './algorithms';
+import { registerAlgorithms, SIGNATURE_CONTEXT_ALGORITHMS, XMLDSIG_MORE_2026_NS } from './algorithms';
 
 /**
  * Optional constraints applied while verifying an XML signature.
@@ -38,6 +38,12 @@ export interface ValidateSignatureOptions {
    * CPU before any key is consulted (CWE-407).
    */
   maxSignatureReferences?: number;
+  /**
+   * The context the application signs and verifies ML-DSA signatures with: a
+   * UTF-8 string or bytes, at most 255 octets, empty by default. A
+   * `SignatureContext` carried in the signature must match it.
+   */
+  signatureContext?: string | Buffer;
 }
 
 /**
@@ -132,30 +138,48 @@ const childElements = (node: Node, localName: string): Element[] => {
 
 const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
 
-// The ML-DSA context carried in SignedInfo/SignatureMethod/SignatureContext
-// (draft-eastlake-rfc9231bis-xmlsec-uris, section 3.3.15), or undefined for
-// the empty context.
-const signatureContext = (signature: Node): Buffer | undefined => {
+const expectedSignatureContext = (signatureContext: string | Buffer | undefined): Buffer => {
+  const context = Buffer.from(signatureContext ?? '');
+  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+    throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
+  }
+  return context;
+};
+
+// Check SignedInfo/SignatureMethod/SignatureContext (draft-eastlake-rfc9231bis-
+// xmlsec-uris, section 3.3.17) against the context the application expects.
+// The draft forbids verifying with the carried context in its place.
+const checkSignatureContext = (signature: Node, expected: Buffer) => {
   const contexts = childElements(signature, 'SignedInfo')
     .flatMap((signedInfo) => childElements(signedInfo, 'SignatureMethod'))
-    .flatMap((method) => childElements(method, 'SignatureContext'));
+    .flatMap((method) =>
+      childElements(method, 'SignatureContext')
+        .filter((element) => element.namespaceURI === XMLDSIG_MORE_2026_NS)
+        .map((element) => ({ element, algorithm: method.getAttribute('Algorithm') ?? '' }))
+    );
   if (contexts.length === 0) {
-    return undefined;
+    return;
   }
   if (contexts.length > 1) {
     throw new Error('invalid signature: more than one SignatureContext');
   }
-  const encoded = (contexts[0].textContent ?? '').replace(/\s/g, '');
+  const [{ element, algorithm }] = contexts;
+  if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(algorithm)) {
+    throw new Error(`invalid signature: SignatureContext is not allowed with '${algorithm}'`);
+  }
+  const encoded = (element.textContent ?? '').replace(/\s/g, '');
   if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
     throw new Error('invalid signature: SignatureContext is not valid base64');
   }
-  const context = Buffer.from(encoded, 'base64');
-  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+  const carried = Buffer.from(encoded, 'base64');
+  if (carried.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
     throw new Error(
       `invalid signature: SignatureContext is longer than ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`
     );
   }
-  return context.length > 0 ? context : undefined;
+  if (!carried.equals(expected)) {
+    throw new Error('invalid signature: SignatureContext does not match the expected context');
+  }
 };
 
 // Count the Reference children of the signature's SignedInfo children by
@@ -221,7 +245,9 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
-  registerAlgorithms(signed, { context: signatureContext(signature) });
+  const context = expectedSignatureContext(options?.signatureContext);
+  checkSignatureContext(signature, context);
+  registerAlgorithms(signed, { context: context.length > 0 ? context : undefined });
   applyAlgorithmAllowlists(signed, options);
 
   assertBoundedReferences(signature, options);
