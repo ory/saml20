@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import type { HashAlgorithm, SignatureAlgorithm, SignedXml } from 'xml-crypto';
+import { SignedXml } from 'xml-crypto';
+import type { HashAlgorithm, SignatureAlgorithm } from 'xml-crypto';
 
 type Digest = 'sha256' | 'sha384' | 'sha512';
 
@@ -9,6 +10,18 @@ const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
 const ECDSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
 const ECDSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384';
 const ECDSA_SHA512 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512';
+
+// RFC 6931, section 2.3.10: RSASSA-PSS with MGF1 on the same hash and a salt
+// as long as the digest.
+const RSA_PSS_URIS: Record<Digest, string> = {
+  sha256: 'http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1',
+  sha384: 'http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1',
+  sha512: 'http://www.w3.org/2007/05/xmldsig-more#sha512-rsa-MGF1',
+};
+
+const DIGEST_LENGTHS: Record<Digest, number> = { sha256: 32, sha384: 48, sha512: 64 };
+
+const isDigest = (hash: string): hash is Digest => hash in DIGEST_LENGTHS;
 
 const DIGEST_URIS: Record<Digest, string> = {
   sha256: 'http://www.w3.org/2001/04/xmlenc#sha256',
@@ -28,21 +41,47 @@ export interface SigningAlgorithm {
   signatureAlgorithm: string;
   /** The DigestMethod Algorithm URI. */
   digestAlgorithm: string;
-  /** The Node.js digest name of the signature, e.g. `sha384`. */
-  digest: Digest;
 }
+
+const rsaPssAlgorithm = (details: crypto.AsymmetricKeyDetails | undefined): SigningAlgorithm => {
+  const hash = details?.hashAlgorithm ?? 'sha256';
+  if (!isDigest(hash)) {
+    throw new Error(
+      `Unsupported signing key: RSA-PSS key requires '${hash}', not one of sha256, sha384 or sha512`
+    );
+  }
+  const mgf1 = details?.mgf1HashAlgorithm;
+  if (mgf1 !== undefined && mgf1 !== hash) {
+    throw new Error(
+      `Unsupported signing key: RSA-PSS key requires MGF1 with '${mgf1}', but its hash is '${hash}'`
+    );
+  }
+  const minimumSalt = details?.saltLength;
+  if (minimumSalt !== undefined && minimumSalt > DIGEST_LENGTHS[hash]) {
+    throw new Error(
+      `Unsupported signing key: RSA-PSS key requires a salt of at least ${minimumSalt} bytes, but ${hash} uses ${DIGEST_LENGTHS[hash]}`
+    );
+  }
+  return { signatureAlgorithm: RSA_PSS_URIS[hash], digestAlgorithm: DIGEST_URIS[hash] };
+};
 
 /**
  * The signature and digest algorithms used to sign with `key`, a PEM private
- * key. RSA keys sign with RSA-SHA256; EC keys on P-256, P-384 and P-521 sign
- * with ECDSA and the hash matching the curve. Any other key type throws.
+ * key. RSA keys sign with RSA-SHA256; RSA-PSS keys sign with RSASSA-PSS on
+ * the key's hash (SHA-256 when unrestricted); EC keys on P-256, P-384 and
+ * P-521 sign with ECDSA and the hash matching the curve. Any other key type
+ * throws.
  */
 const signingAlgorithmFor = (key: string | crypto.KeyObject): SigningAlgorithm => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
   const type = keyObject.asymmetricKeyType;
 
   if (type === 'rsa') {
-    return { signatureAlgorithm: RSA_SHA256, digestAlgorithm: DIGEST_URIS.sha256, digest: 'sha256' };
+    return { signatureAlgorithm: RSA_SHA256, digestAlgorithm: DIGEST_URIS.sha256 };
+  }
+
+  if (type === 'rsa-pss') {
+    return rsaPssAlgorithm(keyObject.asymmetricKeyDetails);
   }
 
   if (type === 'ec') {
@@ -51,7 +90,7 @@ const signingAlgorithmFor = (key: string | crypto.KeyObject): SigningAlgorithm =
     if (!ecdsa) {
       throw new Error(`Unsupported signing key: EC curve '${curve}' is not one of P-256, P-384 or P-521`);
     }
-    return { ...ecdsa, digestAlgorithm: DIGEST_URIS[ecdsa.digest] };
+    return { signatureAlgorithm: ecdsa.signatureAlgorithm, digestAlgorithm: DIGEST_URIS[ecdsa.digest] };
   }
 
   throw new Error(`Unsupported signing key type '${type}'`);
@@ -97,6 +136,41 @@ class EcdsaSignature implements SignatureAlgorithm {
   }
 }
 
+class RsaPssSignature implements SignatureAlgorithm {
+  constructor(private readonly digest: Digest) {}
+
+  private readonly options = {
+    padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+    saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST,
+  };
+
+  getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
+    const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
+    const key = asKeyObject(privateKey, crypto.createPrivateKey);
+    return crypto
+      .sign(this.digest, data as NodeJS.ArrayBufferView, { key, ...this.options })
+      .toString('base64');
+  }
+
+  verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
+    const keyObject = asKeyObject(key, crypto.createPublicKey);
+    const publicKey = keyObject.type === 'public' ? keyObject : crypto.createPublicKey(keyObject);
+    if (publicKey.asymmetricKeyType !== 'rsa' && publicKey.asymmetricKeyType !== 'rsa-pss') {
+      return false;
+    }
+    return crypto.verify(
+      this.digest,
+      Buffer.from(material),
+      { key: publicKey, ...this.options },
+      Buffer.from(signatureValue, 'base64')
+    );
+  }
+
+  getAlgorithmName(): string {
+    return RSA_PSS_URIS[this.digest];
+  }
+}
+
 class Sha384 implements HashAlgorithm {
   getHash(xml: string): string {
     return crypto.createHash('sha384').update(xml, 'utf8').digest('base64');
@@ -123,15 +197,44 @@ const ADDED_SIGNATURE_ALGORITHMS: Record<string, new () => SignatureAlgorithm> =
       super(ECDSA_SHA512, 'sha512');
     }
   },
+  ...Object.fromEntries(
+    (Object.keys(RSA_PSS_URIS) as Digest[]).map((digest) => [
+      RSA_PSS_URIS[digest],
+      class extends RsaPssSignature {
+        constructor() {
+          super(digest);
+        }
+      },
+    ])
+  ),
 };
 
 /**
- * Add the algorithms xml-crypto does not ship (ECDSA signatures and the
- * SHA-384 digest) to a SignedXml instance's registries.
+ * Add the algorithms xml-crypto does not ship (ECDSA, RSASSA-PSS on SHA-384
+ * and SHA-512, and the SHA-384 digest) to a SignedXml instance's registries.
  */
 const registerAlgorithms = (signed: SignedXml) => {
   signed.SignatureAlgorithms = { ...signed.SignatureAlgorithms, ...ADDED_SIGNATURE_ALGORITHMS };
   signed.HashAlgorithms = { ...signed.HashAlgorithms, [DIGEST_URIS.sha384]: Sha384 };
 };
 
-export { signingAlgorithmFor, registerAlgorithms, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512 };
+/**
+ * Sign `data` outside XML, such as the HTTP-Redirect binding's query string,
+ * with the algorithm `signingAlgorithmFor(key)` reports and in the encoding
+ * its URI requires. Returns that URI and the base64 signature.
+ */
+const signDetached = (
+  data: string | Buffer,
+  key: string | crypto.KeyObject
+): { signatureAlgorithm: string; signature: string } => {
+  const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
+  const { signatureAlgorithm } = signingAlgorithmFor(keyObject);
+  const registry = new SignedXml();
+  registerAlgorithms(registry);
+  const algorithm = new registry.SignatureAlgorithms[signatureAlgorithm]();
+  // xml-crypto's own RSA algorithms accept only PEM strings and buffers.
+  const pem = keyObject.export({ type: 'pkcs8', format: 'pem' });
+  return { signatureAlgorithm, signature: algorithm.getSignature(Buffer.from(data), pem) };
+};
+
+export { signingAlgorithmFor, signDetached, registerAlgorithms, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512 };

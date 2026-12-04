@@ -1,10 +1,11 @@
+import crypto from 'crypto';
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { sign } from '../../lib/sign';
 import { validateSignature } from '../../lib/validateSignature';
 import { stripCertHeaderAndFooter } from '../../lib/cert';
 import { thumbprint } from '../../lib/utils';
-import { registerAlgorithms, signingAlgorithmFor } from '../../lib/algorithms';
+import { registerAlgorithms, signDetached, signingAlgorithmFor } from '../../lib/algorithms';
 import { SignedXml } from 'xml-crypto';
 import fs from 'fs';
 
@@ -166,16 +167,138 @@ describe('sign.ts algorithm choice', function () {
     );
   });
 
+  describe('RSA-PSS', function () {
+    const pssCases = [
+      { name: 'an unrestricted key', file: 'rsaPss', hash: 'sha256', digest: 'xmlenc#sha256' },
+      {
+        name: 'a key restricted to SHA-384',
+        file: 'rsaPssSha384',
+        hash: 'sha384',
+        digest: 'xmldsig-more#sha384',
+      },
+    ];
+
+    for (const { name, file, hash, digest } of pssCases) {
+      describe(name, function () {
+        const key = asset(`${file}Key.pem`);
+        const cert = asset(`${file}Cert.crt`);
+
+        it(`uses ${hash.toUpperCase()}-RSA-MGF1, not the PKCS#1 v1.5 label`, function () {
+          const signed = sign(validXml, key, cert, assertionXPath);
+          assert(
+            signed.includes(
+              `<SignatureMethod Algorithm="http://www.w3.org/2007/05/xmldsig-more#${hash}-rsa-MGF1"/>`
+            )
+          );
+          assert(signed.includes(`<DigestMethod Algorithm="http://www.w3.org/2001/04/${digest}"/>`));
+        });
+
+        it('verifies against the signing certificate', function () {
+          assert(validateSignature(sign(validXml, key, cert, assertionXPath), cert, null));
+        });
+
+        it('does not verify after the signed content changes', function () {
+          const signed = sign(validXml, key, cert, assertionXPath);
+          assert.throws(() => validateSignature(signed.replace('>me<', '>you<'), cert, null), {
+            message: 'invalid signature: the signature does not verify',
+          });
+        });
+      });
+    }
+
+    it('does not verify an RSA-PSS-labelled signature with an EC certificate', function () {
+      const sig = new SignedXml({
+        privateKey: asset('ecdsaP256Key.pem'),
+        signatureAlgorithm: 'http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1',
+        canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+      });
+      registerAlgorithms(sig);
+      sig.addReference({
+        xpath: assertionXPath,
+        transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+        digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      });
+      sig.computeSignature(validXml);
+      assert.throws(() => validateSignature(sig.getSignedXml(), asset('ecdsaP256Cert.crt'), null), {
+        message: /^invalid signature: the signature value .* is incorrect$/,
+      });
+    });
+
+    it('refuses a key whose MGF1 hash differs from its message hash', function () {
+      assert.throws(() => sign(validXml, asset('rsaPssMgf1Sha1Key.pem'), publicKey, assertionXPath), {
+        message: "Unsupported signing key: RSA-PSS key requires MGF1 with 'sha1', but its hash is 'sha256'",
+      });
+    });
+
+    it('refuses a key whose minimum salt is longer than its digest', function () {
+      assert.throws(() => sign(validXml, asset('rsaPssSalt64Key.pem'), publicKey, assertionXPath), {
+        message:
+          'Unsupported signing key: RSA-PSS key requires a salt of at least 64 bytes, but sha256 uses 32',
+      });
+    });
+  });
+
+  for (const { name, file } of [
+    { name: 'EC', file: 'ecdsaP256' },
+    { name: 'RSA-PSS', file: 'rsaPss' },
+  ]) {
+    it(`still verifies a signature an earlier version made with an ${name} key under the rsa-sha256 label`, function () {
+      const sig = new SignedXml({
+        privateKey: asset(`${file}Key.pem`),
+        signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+        canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+      });
+      sig.addReference({
+        xpath: assertionXPath,
+        transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+        digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      });
+      sig.computeSignature(validXml);
+      assert(validateSignature(sig.getSignedXml(), asset(`${file}Cert.crt`), null));
+    });
+  }
+
+  describe('signDetached', function () {
+    const verifierFor = (signatureAlgorithm: string) => {
+      const registry = new SignedXml();
+      registerAlgorithms(registry);
+      return new registry.SignatureAlgorithms[signatureAlgorithm]();
+    };
+    const message = 'SAMLRequest=fZJNT8MwDIb%2FSpX7mjZb2RqtlYp2QBoS0sTB&RelayState=abc&SigAlg=x';
+
+    const cases = [
+      { name: 'RSA', key: 'testIdpKey.pem', cert: 'testIdpCert.crt' },
+      { name: 'RSA-PSS', key: 'rsaPssKey.pem', cert: 'rsaPssCert.crt' },
+      { name: 'ECDSA P-256', key: 'ecdsaP256Key.pem', cert: 'ecdsaP256Cert.crt', rsLength: 64 },
+      { name: 'ECDSA P-384', key: 'ecdsaP384Key.pem', cert: 'ecdsaP384Cert.crt', rsLength: 96 },
+    ];
+
+    for (const { name, key, cert, rsLength } of cases) {
+      it(`signs with ${name} the way its SignatureMethod URI requires`, function () {
+        const { signatureAlgorithm, signature } = signDetached(message, asset(key));
+        assert.strictEqual(signatureAlgorithm, signingAlgorithmFor(asset(key)).signatureAlgorithm);
+        assert(verifierFor(signatureAlgorithm).verifySignature(message, asset(cert), signature));
+        if (rsLength) {
+          assert.strictEqual(Buffer.from(signature, 'base64').length, rsLength);
+        }
+      });
+    }
+
+    it('accepts a KeyObject', function () {
+      const keyObject = crypto.createPrivateKey(asset('ecdsaP256Key.pem'));
+      const { signatureAlgorithm, signature } = signDetached(Buffer.from(message), keyObject);
+      assert(verifierFor(signatureAlgorithm).verifySignature(message, asset('ecdsaP256Cert.crt'), signature));
+    });
+  });
+
   it('reports the algorithm for a key, for signing outside XML', function () {
     assert.deepStrictEqual(signingAlgorithmFor(signingKey), {
       signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
       digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
-      digest: 'sha256',
     });
     assert.deepStrictEqual(signingAlgorithmFor(asset('ecdsaP384Key.pem')), {
       signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384',
       digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
-      digest: 'sha384',
     });
   });
 
