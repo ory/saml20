@@ -224,6 +224,35 @@ describe('sign.ts algorithm choice', function () {
       });
     });
 
+    it('does not verify with a certificate whose key fixes MGF1 to another hash', function () {
+      const sig = new SignedXml({
+        privateKey: asset('rsaPssMgf1Sha1Key.pem'),
+        signatureAlgorithm: 'http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1',
+        canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+      });
+      registerAlgorithms(sig);
+      sig.addReference({
+        xpath: assertionXPath,
+        transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+        digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      });
+      sig.computeSignature(validXml);
+      assert.throws(() => validateSignature(sig.getSignedXml(), asset('rsaPssMgf1Sha1Cert.crt'), null), {
+        message: /^invalid signature: the signature value .* is incorrect$/,
+      });
+    });
+
+    it('does not verify with a certificate whose key fixes another message hash', function () {
+      const cert = asset('rsaPssSha384Cert.crt');
+      const relabelled = sign(validXml, asset('rsaPssSha384Key.pem'), cert, assertionXPath).replace(
+        'sha384-rsa-MGF1',
+        'sha256-rsa-MGF1'
+      );
+      assert.throws(() => validateSignature(relabelled, cert, null), {
+        message: /^invalid signature: the signature value .* is incorrect$/,
+      });
+    });
+
     it('refuses a key whose MGF1 hash differs from its message hash', function () {
       assert.throws(() => sign(validXml, asset('rsaPssMgf1Sha1Key.pem'), publicKey, assertionXPath), {
         message: "Unsupported signing key: RSA-PSS key requires MGF1 with 'sha1', but its hash is 'sha256'",

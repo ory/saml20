@@ -43,6 +43,25 @@ export interface SigningAlgorithm {
   digestAlgorithm: string;
 }
 
+// Why an RSA-PSS key's restrictions rule out RSASSA-PSS on `hash` as the
+// RFC 6931 URIs define it, or undefined when they allow it. Node.js applies a
+// key's restrictions over the options it is given.
+const rsaPssMismatch = (details: crypto.AsymmetricKeyDetails | undefined, hash: Digest) => {
+  const keyHash = details?.hashAlgorithm;
+  if (keyHash !== undefined && keyHash !== hash) {
+    return `RSA-PSS key requires '${keyHash}', but the signature uses '${hash}'`;
+  }
+  const mgf1 = details?.mgf1HashAlgorithm;
+  if (mgf1 !== undefined && mgf1 !== hash) {
+    return `RSA-PSS key requires MGF1 with '${mgf1}', but its hash is '${hash}'`;
+  }
+  const minimumSalt = details?.saltLength;
+  if (minimumSalt !== undefined && minimumSalt > DIGEST_LENGTHS[hash]) {
+    return `RSA-PSS key requires a salt of at least ${minimumSalt} bytes, but ${hash} uses ${DIGEST_LENGTHS[hash]}`;
+  }
+  return undefined;
+};
+
 const rsaPssAlgorithm = (details: crypto.AsymmetricKeyDetails | undefined): SigningAlgorithm => {
   const hash = details?.hashAlgorithm ?? 'sha256';
   if (!isDigest(hash)) {
@@ -50,17 +69,9 @@ const rsaPssAlgorithm = (details: crypto.AsymmetricKeyDetails | undefined): Sign
       `Unsupported signing key: RSA-PSS key requires '${hash}', not one of sha256, sha384 or sha512`
     );
   }
-  const mgf1 = details?.mgf1HashAlgorithm;
-  if (mgf1 !== undefined && mgf1 !== hash) {
-    throw new Error(
-      `Unsupported signing key: RSA-PSS key requires MGF1 with '${mgf1}', but its hash is '${hash}'`
-    );
-  }
-  const minimumSalt = details?.saltLength;
-  if (minimumSalt !== undefined && minimumSalt > DIGEST_LENGTHS[hash]) {
-    throw new Error(
-      `Unsupported signing key: RSA-PSS key requires a salt of at least ${minimumSalt} bytes, but ${hash} uses ${DIGEST_LENGTHS[hash]}`
-    );
+  const mismatch = rsaPssMismatch(details, hash);
+  if (mismatch) {
+    throw new Error(`Unsupported signing key: ${mismatch}`);
   }
   return { signatureAlgorithm: RSA_PSS_URIS[hash], digestAlgorithm: DIGEST_URIS[hash] };
 };
@@ -155,7 +166,11 @@ class RsaPssSignature implements SignatureAlgorithm {
   verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
     const keyObject = asKeyObject(key, crypto.createPublicKey);
     const publicKey = keyObject.type === 'public' ? keyObject : crypto.createPublicKey(keyObject);
-    if (publicKey.asymmetricKeyType !== 'rsa' && publicKey.asymmetricKeyType !== 'rsa-pss') {
+    const type = publicKey.asymmetricKeyType;
+    if (
+      type !== 'rsa' &&
+      (type !== 'rsa-pss' || rsaPssMismatch(publicKey.asymmetricKeyDetails, this.digest))
+    ) {
       return false;
     }
     return crypto.verify(
