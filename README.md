@@ -32,6 +32,7 @@ Verifies a SAML Response (or a lone Assertion) and resolves with the user's prof
 - `bypassExpiration` (optional). This flag indicates expiration validation bypass (useful for testing, not recommended in production environments);
 - `allowedSignatureAlgorithms` / `allowedHashAlgorithms` (optional). Algorithm allowlists forwarded to `validateSignature`, see below.
 - `maxSignatureReferences` (optional). Ceiling on `SignedInfo/Reference` elements, forwarded to `validateSignature`, see below.
+- `signatureContext` (optional). The ML-DSA context, forwarded to `validateSignature`, see below.
 - `reportEncryption` (optional). When the assertion was encrypted, return how in `profile.encryption`: `dataAlgorithm` and `keyTransportAlgorithm`, the `EncryptionMethod` algorithm URIs of the `EncryptedData` and the `EncryptedKey`, and `signaturePlacement`, which is `response` when the signature verifies over the response as received, encrypted assertion included, and `assertion_only` when it verifies only once the assertion is decrypted. It describes the assertion that validated, and is left out when that assertion was not encrypted or another assertion in the response makes it uncertain which one was decrypted. It does not change which responses validate. A response with both its assertion and the `Response` signed costs one more signature verification.
 
 ```javascript
@@ -82,6 +83,7 @@ Verifies the XML signature on `xml` and returns the signed XML. Read the documen
 When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
 
 - `maxSignatureReferences` — maximum number of `Reference` elements accepted in the signature's `SignedInfo` (default 16). A SAML signature carries exactly one. The ceiling bounds the work `xml-crypto` does before it verifies `SignatureValue`: every Reference is canonicalized first, so an unbounded list is an unauthenticated CPU denial of service. A document over the ceiling is rejected with `invalid signature: SignedInfo declares N References; at most M are allowed`, before any canonicalization.
+- `signatureContext` — the context, a string (UTF-8) or a Buffer of at most 255 octets, that ML-DSA signatures are verified with. It defaults to the empty context. The document never chooses it: a `SignatureContext` element in the signature must match it, or the signature is rejected with `invalid signature: SignatureContext does not match the expected context`.
 
 ```javascript
 var saml = require('@boxyhq/saml20').default;
@@ -112,7 +114,7 @@ var signedXml = saml.validateSignature(xml, publicKey, null, {
 | EC on P-521                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512`                            | SHA-512                     |
 | ML-DSA-44, ML-DSA-65 or ML-DSA-87              | `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44`, `#ml-dsa-65` or `#ml-dsa-87` | SHA-256, SHA-384 or SHA-512 |
 
-ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context. On verification, a `SignatureContext` in `SignatureMethod` is honoured; it must be base64, at most 255 bytes, and appear at most once. ML-DSA needs Node.js 24.8 or later.
+ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context. Verification uses the context the application passes as `signatureContext`, never one taken from the document. A `SignatureContext` element (section 3.3.17, in the `http://www.w3.org/2026/08/xmldsig-more#` namespace) inside `SignatureMethod` must be base64, at most 255 octets, appear at most once and match that context; it is only allowed with ML-DSA, and an element with that name in any other namespace is ignored. ML-DSA needs Node.js 24.8 or later.
 
 Any other key is refused with an error instead of producing a signature that verifiers would reject: Ed25519 and other key types, EC keys on other curves, and RSA-PSS keys whose restrictions the RSASSA-PSS URIs cannot express (an MGF1 hash that differs from the message hash, or a minimum salt longer than the digest).
 
