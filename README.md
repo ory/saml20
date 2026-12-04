@@ -127,8 +127,9 @@ const samlRequest = zlib.deflateRawSync(request).toString('base64');
 const sigAlg = saml.signingAlgorithmFor(privateKey).signatureAlgorithm;
 const query = `SAMLRequest=${encodeURIComponent(samlRequest)}&SigAlg=${encodeURIComponent(sigAlg)}`;
 const { signature } = saml.signDetached(query, privateKey);
-const separator = new URL(ssoUrl).search ? '&' : '?';
-const url = `${ssoUrl}${separator}${query}&Signature=${encodeURIComponent(signature)}`;
+const url = new URL(ssoUrl);
+const existing = url.search.slice(1);
+url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURIComponent(signature)}`;
 ```
 
 ## Upgrading: the signature algorithm follows the key
