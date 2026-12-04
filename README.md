@@ -117,10 +117,15 @@ Any other key is refused with an error instead of producing a signature that ver
 
 `saml.signDetached(data, privateKey)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) and PSS padding with a digest-length salt for RSASSA-PSS.
 
+For the HTTP-Redirect binding (SAML bindings, section 3.4.4.1), the signature covers the query string `SAMLRequest=...&RelayState=...&SigAlg=...`, leaving out `RelayState` when there is none. `SAMLRequest` is the request XML compressed with raw DEFLATE (no zlib header), then base64-encoded, then URL-encoded. The XML itself is not signed in this binding, so call `request()` without `signingKey`:
+
 ```javascript
-const query = `SAMLRequest=${encodeURIComponent(request)}&SigAlg=${encodeURIComponent(
-  saml.signingAlgorithmFor(privateKey).signatureAlgorithm
-)}`;
+const zlib = require('zlib');
+
+const { request } = saml.request({ ssoUrl, entityID, callbackUrl });
+const samlRequest = zlib.deflateRawSync(request).toString('base64');
+const sigAlg = saml.signingAlgorithmFor(privateKey).signatureAlgorithm;
+const query = `SAMLRequest=${encodeURIComponent(samlRequest)}&SigAlg=${encodeURIComponent(sigAlg)}`;
 const { signature } = saml.signDetached(query, privateKey);
 const url = `${ssoUrl}?${query}&Signature=${encodeURIComponent(signature)}`;
 ```
