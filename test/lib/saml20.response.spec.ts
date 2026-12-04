@@ -148,13 +148,16 @@ describe('lib.saml20.response', function () {
       audience,
       bypassExpiration: true,
     };
-    await assert.rejects(validate(xml, options), (err: WrapError) => {
-      assert.strictEqual(
-        err.inner?.message,
-        'invalid signature: SignatureContext does not match the expected context'
-      );
-      return true;
-    });
+    await assert.rejects(
+      validate(xml, { ...options, signatureContext: 'another context' }),
+      (err: WrapError) => {
+        assert.strictEqual(
+          err.inner?.message,
+          'invalid signature: SignatureContext does not match the expected context'
+        );
+        return true;
+      }
+    );
     // The signature verifies; the bare test assertion then fails the SAML checks that follow.
     await assert.rejects(validate(xml, { ...options, signatureContext: 'saml20 test context' }), {
       message: 'SAML Assertion version not supported.',

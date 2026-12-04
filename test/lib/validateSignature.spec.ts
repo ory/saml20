@@ -823,26 +823,46 @@ describe('validateSignature.ts - ML-DSA documents from another implementation', 
     assert(validateSignature(withContext, cert, null, { signatureContext: Buffer.from(signatureContext) }));
   });
 
-  it('does not take the context from the document', function () {
-    assert.throws(() => validateSignature(withContext, cert, null), {
-      message: 'invalid signature: SignatureContext does not match the expected context',
-    });
-    assert.throws(() => validateSignature(withContext, cert, null, { signatureContext: 'another context' }), {
-      message: 'invalid signature: SignatureContext does not match the expected context',
-    });
+  it('uses the SignatureContext when the application supplies no context', function () {
+    assert(validateSignature(withContext, cert, null));
   });
 
-  it('verifies a context signature that carries no SignatureContext', function () {
-    assert(validateSignature(withoutElement, cert, null, { signatureContext }));
+  it('does not take the context from the document when the application supplies one', function () {
+    for (const other of ['another context', '']) {
+      assert.throws(() => validateSignature(withContext, cert, null, { signatureContext: other }), {
+        message: 'invalid signature: SignatureContext does not match the expected context',
+      });
+    }
+  });
+
+  it('rejects an ML-DSA signature without SignatureContext when the application supplies a context', function () {
+    assert.throws(() => validateSignature(withoutElement, cert, null, { signatureContext }), {
+      message: 'invalid signature: SignatureContext is missing',
+    });
     assert.throws(() => validateSignature(withoutElement, cert, null), {
       message: /^invalid signature: the signature value .* is incorrect$/,
     });
   });
 
+  it('accepts the absent SignatureContext when the application supplies the empty context', function () {
+    assert(validateSignature(plain, cert, null, { signatureContext: '' }));
+  });
+
+  it('does not require SignatureContext for an algorithm that takes no context', function () {
+    const rsaCert = fs.readFileSync('./test/assets/certificates/testIdpCert.crt').toString();
+    const signed = sign(
+      plain.replace(/<Signature[\s\S]*<\/Signature>/, ''),
+      fs.readFileSync('./test/assets/certificates/testIdpKey.pem').toString(),
+      rsaCert,
+      '/*[local-name(.)="Assertion"]'
+    );
+    assert(validateSignature(signed, rsaCert, null, { signatureContext }));
+  });
+
   it('ignores an element named SignatureContext in another namespace', function () {
     assert(validateSignature(foreignElement, cert, null));
     assert.throws(() => validateSignature(foreignElement, cert, null, { signatureContext }), {
-      message: /^invalid signature: the signature value .* is incorrect$/,
+      message: 'invalid signature: SignatureContext is missing',
     });
   });
 

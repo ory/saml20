@@ -138,30 +138,41 @@ const childElements = (node: Node, localName: string): Element[] => {
 
 const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
 
-const expectedSignatureContext = (signatureContext: string | Buffer | undefined): Buffer => {
-  const context = Buffer.from(signatureContext ?? '');
+const expectedSignatureContext = (signatureContext: string | Buffer | undefined): Buffer | undefined => {
+  if (signatureContext === undefined) {
+    return undefined;
+  }
+  const context = Buffer.from(signatureContext);
   if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
     throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
   }
   return context;
 };
 
-// Check SignedInfo/SignatureMethod/SignatureContext (draft-eastlake-rfc9231bis-
-// xmlsec-uris, section 3.3.17) against the context the application expects.
-// The draft forbids verifying with the carried context in its place.
-const checkSignatureContext = (signature: Node, expected: Buffer) => {
-  const contexts = childElements(signature, 'SignedInfo')
-    .flatMap((signedInfo) => childElements(signedInfo, 'SignatureMethod'))
-    .flatMap((method) =>
-      childElements(method, 'SignatureContext')
-        .filter((element) => element.namespaceURI === XMLDSIG_MORE_2026_NS)
-        .map((element) => ({ element, algorithm: method.getAttribute('Algorithm') ?? '' }))
-    );
-  if (contexts.length === 0) {
-    return;
-  }
+// The context to verify with, following draft-eastlake-rfc9231bis-xmlsec-uris,
+// section 3.3.17: the application's context when it supplies one, which a
+// SignatureContext must then match and may only omit when that context is
+// empty; otherwise the SignatureContext content, or the empty context.
+const signatureContextFor = (signature: Node, expected: Buffer | undefined): Buffer => {
+  const methods = childElements(signature, 'SignedInfo').flatMap((signedInfo) =>
+    childElements(signedInfo, 'SignatureMethod')
+  );
+  const contexts = methods.flatMap((method) =>
+    childElements(method, 'SignatureContext')
+      .filter((element) => element.namespaceURI === XMLDSIG_MORE_2026_NS)
+      .map((element) => ({ element, algorithm: method.getAttribute('Algorithm') ?? '' }))
+  );
   if (contexts.length > 1) {
     throw new Error('invalid signature: more than one SignatureContext');
+  }
+  if (contexts.length === 0) {
+    const takesContext = methods.some((method) =>
+      SIGNATURE_CONTEXT_ALGORITHMS.includes(method.getAttribute('Algorithm') ?? '')
+    );
+    if (expected && expected.length > 0 && takesContext) {
+      throw new Error('invalid signature: SignatureContext is missing');
+    }
+    return expected ?? Buffer.alloc(0);
   }
   const [{ element, algorithm }] = contexts;
   if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(algorithm)) {
@@ -177,9 +188,10 @@ const checkSignatureContext = (signature: Node, expected: Buffer) => {
       `invalid signature: SignatureContext is longer than ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`
     );
   }
-  if (!carried.equals(expected)) {
+  if (expected && !carried.equals(expected)) {
     throw new Error('invalid signature: SignatureContext does not match the expected context');
   }
+  return carried;
 };
 
 // Count the Reference children of the signature's SignedInfo children by
@@ -245,8 +257,7 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
-  const context = expectedSignatureContext(options?.signatureContext);
-  checkSignatureContext(signature, context);
+  const context = signatureContextFor(signature, expectedSignatureContext(options?.signatureContext));
   registerAlgorithms(signed, { context: context.length > 0 ? context : undefined });
   applyAlgorithmAllowlists(signed, options);
 
