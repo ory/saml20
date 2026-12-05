@@ -258,7 +258,9 @@ class MlDsaSignature implements SignatureAlgorithm {
   getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
     const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
     const key = asKeyObject(privateKey, crypto.createPrivateKey);
-    return crypto.sign(null, data as NodeJS.ArrayBufferView, key).toString('base64');
+    return crypto
+      .sign(null, data as NodeJS.ArrayBufferView, { key, context: this.context })
+      .toString('base64');
   }
 
   verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
@@ -349,15 +351,17 @@ const registerAlgorithms = (signed: SignedXml, { context }: { context?: Buffer }
  * Sign `data` outside XML, such as the HTTP-Redirect binding's query string,
  * with the algorithm `signingAlgorithmFor(key)` reports and in the encoding
  * its URI requires. Returns that URI and the base64 signature.
+ * `signatureContext` is the ML-DSA context to sign with.
  */
 const signDetached = (
   data: string | Buffer,
-  key: string | crypto.KeyObject
+  key: string | crypto.KeyObject,
+  options: { signatureContext?: string | Buffer } = {}
 ): { signatureAlgorithm: string; signature: string } => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
   const { signatureAlgorithm } = signingAlgorithmFor(keyObject);
   const registry = new SignedXml();
-  registerAlgorithms(registry);
+  registerAlgorithms(registry, { context: signingContext(signatureAlgorithm, options.signatureContext) });
   const algorithm = new registry.SignatureAlgorithms[signatureAlgorithm]();
   // xml-crypto's own RSA algorithms accept only PEM strings and buffers.
   const pem = keyObject.export({ type: 'pkcs8', format: 'pem' });
@@ -373,6 +377,20 @@ const signatureContextOption = (signatureContext: string | Buffer | undefined): 
   const context = Buffer.from(signatureContext);
   if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
     throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
+  }
+  return context;
+};
+
+const signingContext = (
+  signatureAlgorithm: string,
+  signatureContext: string | Buffer | undefined
+): Buffer | undefined => {
+  const context = signatureContextOption(signatureContext);
+  if (!context || context.length === 0) {
+    return undefined;
+  }
+  if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(signatureAlgorithm)) {
+    throw new Error(`signatureContext is only allowed with ML-DSA, not '${signatureAlgorithm}'`);
   }
   return context;
 };
@@ -452,6 +470,7 @@ export {
   signDetached,
   verifyDetached,
   signatureContextOption,
+  signingContext,
   MAX_SIGNATURE_CONTEXT_OCTETS,
   registerAlgorithms,
   SIGNATURE_CONTEXT_ALGORITHMS,

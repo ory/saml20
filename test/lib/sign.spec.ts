@@ -556,6 +556,85 @@ describe('sign.ts algorithm choice', function () {
     });
   }
 
+  describe('signatureContext', function () {
+    const key = asset('mldsa65Key.pem');
+    const cert = asset('mldsa65Cert.crt');
+    const context = 'urn:example:saml';
+
+    it('writes the context in a SignatureContext inside SignatureMethod and signs with it', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: context });
+      assert(
+        signed.includes(
+          '<SignatureMethod Algorithm="http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65">' +
+            '<dsig-more26:SignatureContext xmlns:dsig-more26="http://www.w3.org/2026/08/xmldsig-more#">' +
+            Buffer.from(context).toString('base64') +
+            '</dsig-more26:SignatureContext></SignatureMethod>'
+        )
+      );
+      assert(validateSignature(signed, cert, null, { signatureContext: context }));
+      assert(validateSignature(signed, cert, null, { signatureContext: Buffer.from(context) }));
+      assert(validateSignature(signed, cert, null));
+      assert.throws(() => validateSignature(signed, cert, null, { signatureContext: 'urn:example:other' }), {
+        message: 'invalid signature: SignatureContext does not match the expected context',
+      });
+    });
+
+    it('signs with the context, not only names it', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: context });
+      const emptied = signed.replace(
+        /<dsig-more26:SignatureContext [^>]*>[^<]*<\/dsig-more26:SignatureContext>/,
+        ''
+      );
+      assert.notStrictEqual(emptied, signed);
+      assert.throws(() => validateSignature(emptied, cert, null), {
+        message: /^invalid signature: the signature value .* is incorrect$/,
+      });
+    });
+
+    it('writes no SignatureContext for the empty context', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: '' });
+      assert(!signed.includes('SignatureContext'));
+      assert(validateSignature(signed, cert, null, { signatureContext: '' }));
+    });
+
+    it('refuses a context with a key whose algorithm takes none', function () {
+      assert.throws(
+        () => sign(validXml, signingKey, publicKey, assertionXPath, { signatureContext: context }),
+        {
+          message:
+            "signatureContext is only allowed with ML-DSA, not 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'",
+        }
+      );
+    });
+
+    it('refuses a context longer than 255 octets', function () {
+      assert.throws(
+        () => sign(validXml, key, cert, assertionXPath, { signatureContext: Buffer.alloc(256) }),
+        {
+          message: 'signatureContext must be at most 255 octets',
+        }
+      );
+    });
+
+    it('signs detached data with the context', function () {
+      const { signature } = signDetached('data', key, { signatureContext: context });
+      const publicKey = crypto.createPublicKey(cert);
+      assert(
+        crypto.verify(
+          null,
+          Buffer.from('data'),
+          { key: publicKey, context: Buffer.from(context) },
+          Buffer.from(signature, 'base64')
+        )
+      );
+      assert(!crypto.verify(null, Buffer.from('data'), publicKey, Buffer.from(signature, 'base64')));
+      assert.throws(() => signDetached('data', signingKey, { signatureContext: context }), {
+        message:
+          "signatureContext is only allowed with ML-DSA, not 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'",
+      });
+    });
+  });
+
   it('does not verify an ML-DSA signature against a certificate of another parameter set', function () {
     const signed = sign(validXml, asset('mldsa65Key.pem'), asset('mldsa65Cert.crt'), assertionXPath);
     assert.throws(() => validateSignature(signed, asset('mldsa44Cert.crt'), null), {

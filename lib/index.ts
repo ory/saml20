@@ -114,3 +114,4 @@ export type {
 };
 
 export type { SigningAlgorithm, VerifyDetachedOptions } from './algorithms';
+export type { SignOptions } from './sign';
