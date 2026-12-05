@@ -39,9 +39,11 @@ export interface ValidateSignatureOptions {
    */
   maxSignatureReferences?: number;
   /**
-   * The context the application signs and verifies ML-DSA signatures with: a
-   * UTF-8 string or bytes, at most 255 octets, empty by default. A
-   * `SignatureContext` carried in the signature must match it.
+   * The context ML-DSA signatures are verified with: a UTF-8 string or bytes,
+   * at most 255 octets. When given, a `SignatureContext` carried in the
+   * signature must match it, and may be absent only if it is empty. When
+   * omitted, the carried `SignatureContext` is used, or the empty context when
+   * there is none.
    */
   signatureContext?: string | Buffer;
 }
