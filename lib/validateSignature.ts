@@ -3,7 +3,13 @@ import { select } from 'xpath';
 import { parseFromString, thumbprint } from './utils';
 import { certToPEM } from './cert';
 import { XMLDSIG_NS } from './constants';
-import { registerAlgorithms, SIGNATURE_CONTEXT_ALGORITHMS, XMLDSIG_MORE_2026_NS } from './algorithms';
+import {
+  MAX_SIGNATURE_CONTEXT_OCTETS,
+  registerAlgorithms,
+  signatureContextOption,
+  SIGNATURE_CONTEXT_ALGORITHMS,
+  XMLDSIG_MORE_2026_NS,
+} from './algorithms';
 
 /**
  * Optional constraints applied while verifying an XML signature.
@@ -138,19 +144,6 @@ const childElements = (node: Node, localName: string): Element[] => {
   return matches;
 };
 
-const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
-
-const expectedSignatureContext = (signatureContext: string | Buffer | undefined): Buffer | undefined => {
-  if (signatureContext === undefined) {
-    return undefined;
-  }
-  const context = Buffer.from(signatureContext);
-  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
-    throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
-  }
-  return context;
-};
-
 // The context to verify with, following draft-eastlake-rfc9231bis-xmlsec-uris,
 // section 3.3.17: the application's context when it supplies one, which a
 // SignatureContext must then match and may only omit when that context is
@@ -259,7 +252,7 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
-  const context = signatureContextFor(signature, expectedSignatureContext(options?.signatureContext));
+  const context = signatureContextFor(signature, signatureContextOption(options?.signatureContext));
   registerAlgorithms(signed, { context: context.length > 0 ? context : undefined });
   applyAlgorithmAllowlists(signed, options);
 

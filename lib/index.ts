@@ -17,7 +17,7 @@ import type { ParsedResponse } from './response';
 import { parseMetadata, createIdPMetadataXML, createSPMetadataXML } from './metadata';
 import { createPostForm } from './post';
 import { sign } from './sign';
-import { signDetached, signingAlgorithmFor } from './algorithms';
+import { signDetached, signingAlgorithmFor, verifyDetached } from './algorithms';
 import { containsDoctype } from './utils';
 import { parseLogoutResponse, createLogoutRequest, parseLogoutRequest, createLogoutResponse } from './logout';
 import type {
@@ -46,6 +46,7 @@ export default {
   sign,
   signingAlgorithmFor,
   signDetached,
+  verifyDetached,
   validateSignature,
   DEFAULT_MAX_SIGNATURE_REFERENCES,
   parseIssuer,
@@ -79,6 +80,7 @@ export {
   sign,
   signingAlgorithmFor,
   signDetached,
+  verifyDetached,
   validateSignature,
   DEFAULT_MAX_SIGNATURE_REFERENCES,
   parseIssuer,
@@ -111,4 +113,4 @@ export type {
   DecodeBase64Options,
 };
 
-export type { SigningAlgorithm } from './algorithms';
+export type { SigningAlgorithm, VerifyDetachedOptions } from './algorithms';

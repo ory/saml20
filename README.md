@@ -80,7 +80,7 @@ Verifies the XML signature on `xml` and returns the signed XML. Read the documen
 - `allowedSignatureAlgorithms` — accepted `SignatureMethod` URIs.
 - `allowedHashAlgorithms` — accepted `DigestMethod` URIs.
 
-When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
+When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA384, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
 
 - `maxSignatureReferences` — maximum number of `Reference` elements accepted in the signature's `SignedInfo` (default 16). A SAML signature carries exactly one. The ceiling bounds the work `xml-crypto` does before it verifies `SignatureValue`: every Reference is canonicalized first, so an unbounded list is an unauthenticated CPU denial of service. A document over the ceiling is rejected with `invalid signature: SignedInfo declares N References; at most M are allowed`, before any canonicalization.
 - `signatureContext` — the context, a string (UTF-8) or a Buffer of at most 255 octets, that ML-DSA signatures are verified with. When it is given, a `SignatureContext` element in the signature must match it (`invalid signature: SignatureContext does not match the expected context`), and an ML-DSA signature without one is rejected unless the context is empty (`invalid signature: SignatureContext is missing`). When it is omitted, the `SignatureContext` content is used, or the empty context when there is none. Pass it whenever your application uses a context: otherwise the document chooses it.
@@ -135,6 +135,36 @@ const { signature } = saml.signDetached(query, privateKey);
 const url = new URL(ssoUrl);
 const existing = url.search.slice(1);
 url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURIComponent(signature)}`;
+```
+
+`saml.verifyDetached(data, signature, signatureAlgorithm, publicKey, options?)` is the counterpart: it verifies a base64 `signature` over `data` with the algorithm `signatureAlgorithm` names, and returns `true` or `false`. `publicKey` is a certificate (PEM or bare base64), a public key PEM or a `KeyObject`. It throws when the algorithm is not implemented or not allowed (`signature algorithm '<uri>' is not supported` or `... is not allowed`) and when the key cannot be read. A signature never verifies with a key of another type than the URI names, so an EC certificate does not verify a signature labelled `rsa-sha256`.
+
+`options`:
+
+- `allowedSignatureAlgorithms` — accepted signature algorithm URIs. When omitted, every algorithm in the table above is accepted, and RSA-SHA384 and RSA-SHA512; RSA-SHA1 is accepted only when this list names it.
+- `signatureContext` — the context ML-DSA signatures are verified with, as for `validateSignature`. Defaults to the empty context.
+
+To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` (or `SAMLResponse`), `RelayState` when present and `SigAlg`, in that order. Refuse a query that repeats one of these parameters, then URL-decode only `SigAlg` and `Signature`:
+
+```javascript
+const raw = new Map();
+for (const pair of rawQuery.split('&')) {
+  const [name] = pair.split('=', 1);
+  if (raw.has(name)) {
+    throw new Error(`${name} is repeated`);
+  }
+  raw.set(name, pair.slice(name.length + 1));
+}
+const signed = ['SAMLRequest', 'RelayState', 'SigAlg']
+  .filter((name) => raw.has(name))
+  .map((name) => `${name}=${raw.get(name)}`)
+  .join('&');
+const valid = saml.verifyDetached(
+  signed,
+  decodeURIComponent(raw.get('Signature')),
+  decodeURIComponent(raw.get('SigAlg')),
+  certificate
+);
 ```
 
 ## Upgrading: the signature algorithm follows the key
