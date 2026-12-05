@@ -37,6 +37,7 @@ const api = [
   'stripCertHeaderAndFooter',
   'validate',
   'validateSignature',
+  'verifyDetached',
 ];
 
 describe('public API', function () {

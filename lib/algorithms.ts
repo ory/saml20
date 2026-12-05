@@ -1,10 +1,16 @@
 import crypto from 'crypto';
 import { SignedXml } from 'xml-crypto';
 import type { HashAlgorithm, SignatureAlgorithm } from 'xml-crypto';
+import { certToPEM } from './cert';
 
 type Digest = 'sha256' | 'sha384' | 'sha512';
 
+const RSA_SHA1 = 'http://www.w3.org/2000/09/xmldsig#rsa-sha1';
 const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+// RFC 6931, section 2.3.2.
+const RSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384';
+const RSA_SHA512 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512';
+const RSA_PKCS1_URIS: readonly string[] = [RSA_SHA1, RSA_SHA256, RSA_SHA384, RSA_SHA512];
 
 // RFC 6931, section 2.3.6.
 const ECDSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
@@ -176,6 +182,32 @@ class EcdsaSignature implements SignatureAlgorithm {
   }
 }
 
+class RsaSha384Signature implements SignatureAlgorithm {
+  getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
+    const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
+    const key = asKeyObject(privateKey, crypto.createPrivateKey);
+    return crypto.sign('sha384', data as NodeJS.ArrayBufferView, key).toString('base64');
+  }
+
+  verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
+    const keyObject = asKeyObject(key, crypto.createPublicKey);
+    const publicKey = keyObject.type === 'public' ? keyObject : crypto.createPublicKey(keyObject);
+    if (publicKey.asymmetricKeyType !== 'rsa') {
+      return false;
+    }
+    return crypto.verify(
+      'sha384',
+      Buffer.from(material),
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      Buffer.from(signatureValue, 'base64')
+    );
+  }
+
+  getAlgorithmName(): string {
+    return RSA_SHA384;
+  }
+}
+
 class RsaPssSignature implements SignatureAlgorithm {
   constructor(private readonly digest: Digest) {}
 
@@ -226,7 +258,9 @@ class MlDsaSignature implements SignatureAlgorithm {
   getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
     const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
     const key = asKeyObject(privateKey, crypto.createPrivateKey);
-    return crypto.sign(null, data as NodeJS.ArrayBufferView, key).toString('base64');
+    return crypto
+      .sign(null, data as NodeJS.ArrayBufferView, { key, context: this.context })
+      .toString('base64');
   }
 
   verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
@@ -259,6 +293,7 @@ class Sha384 implements HashAlgorithm {
 }
 
 const ADDED_SIGNATURE_ALGORITHMS: Record<string, new () => SignatureAlgorithm> = {
+  [RSA_SHA384]: RsaSha384Signature,
   [ECDSA_SHA256]: class extends EcdsaSignature {
     constructor() {
       super(ECDSA_SHA256, 'sha256');
@@ -316,24 +351,127 @@ const registerAlgorithms = (signed: SignedXml, { context }: { context?: Buffer }
  * Sign `data` outside XML, such as the HTTP-Redirect binding's query string,
  * with the algorithm `signingAlgorithmFor(key)` reports and in the encoding
  * its URI requires. Returns that URI and the base64 signature.
+ * `signatureContext` is the ML-DSA context to sign with.
  */
 const signDetached = (
   data: string | Buffer,
-  key: string | crypto.KeyObject
+  key: string | crypto.KeyObject,
+  options: { signatureContext?: string | Buffer } = {}
 ): { signatureAlgorithm: string; signature: string } => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
   const { signatureAlgorithm } = signingAlgorithmFor(keyObject);
   const registry = new SignedXml();
-  registerAlgorithms(registry);
+  registerAlgorithms(registry, { context: signingContext(signatureAlgorithm, options.signatureContext) });
   const algorithm = new registry.SignatureAlgorithms[signatureAlgorithm]();
   // xml-crypto's own RSA algorithms accept only PEM strings and buffers.
   const pem = keyObject.export({ type: 'pkcs8', format: 'pem' });
   return { signatureAlgorithm, signature: algorithm.getSignature(Buffer.from(data), pem) };
 };
 
+const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
+
+const signatureContextOption = (signatureContext: string | Buffer | undefined): Buffer | undefined => {
+  if (signatureContext === undefined) {
+    return undefined;
+  }
+  const context = Buffer.from(signatureContext);
+  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+    throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
+  }
+  return context;
+};
+
+const signingContext = (
+  signatureAlgorithm: string,
+  signatureContext: string | Buffer | undefined
+): Buffer | undefined => {
+  const context = signatureContextOption(signatureContext);
+  if (!context || context.length === 0) {
+    return undefined;
+  }
+  if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(signatureAlgorithm)) {
+    throw new Error(`signatureContext is only allowed with ML-DSA, not '${signatureAlgorithm}'`);
+  }
+  return context;
+};
+
+const DETACHED_SIGNATURE_ALGORITHMS: readonly string[] = [
+  RSA_SHA256,
+  RSA_SHA384,
+  RSA_SHA512,
+  ...Object.values(RSA_PSS_URIS),
+  ECDSA_SHA256,
+  ECDSA_SHA384,
+  ECDSA_SHA512,
+  ...SIGNATURE_CONTEXT_ALGORITHMS,
+];
+
+export interface VerifyDetachedOptions {
+  /**
+   * Accepted signature algorithm URIs. Defaults to every implemented
+   * algorithm except RSA-SHA1, which is accepted only when listed here.
+   */
+  allowedSignatureAlgorithms?: string[];
+  /**
+   * The context ML-DSA signatures are verified with: a UTF-8 string or bytes,
+   * at most 255 octets. Defaults to the empty context.
+   */
+  signatureContext?: string | Buffer;
+}
+
+const detachedPublicKey = (key: string | crypto.KeyObject): crypto.KeyObject => {
+  if (key instanceof crypto.KeyObject) {
+    return key.type === 'public' ? key : crypto.createPublicKey(key);
+  }
+  return crypto.createPublicKey(key.includes('-----BEGIN') ? key : certToPEM(key.replace(/\s/g, '')));
+};
+
+/**
+ * Verify a signature made outside XML, such as the HTTP-Redirect binding's
+ * query string, the counterpart of `signDetached`. `signature` is base64 and
+ * `signatureAlgorithm` its URI (the binding's SigAlg); `publicKey` is a
+ * certificate (PEM or bare base64), a public key PEM or a KeyObject. Returns
+ * whether the signature verifies, and throws when the algorithm is not
+ * implemented or not allowed, or the key cannot be read. A key of another
+ * type than the algorithm names never verifies.
+ */
+const verifyDetached = (
+  data: string | Buffer,
+  signature: string,
+  signatureAlgorithm: string,
+  publicKey: string | crypto.KeyObject,
+  options: VerifyDetachedOptions = {}
+): boolean => {
+  const context = signatureContextOption(options.signatureContext);
+  const registry = new SignedXml();
+  registerAlgorithms(registry, { context: context && context.length > 0 ? context : undefined });
+  if (!Object.prototype.hasOwnProperty.call(registry.SignatureAlgorithms, signatureAlgorithm)) {
+    throw new Error(`signature algorithm '${signatureAlgorithm}' is not supported`);
+  }
+  const allowed = options.allowedSignatureAlgorithms ?? DETACHED_SIGNATURE_ALGORITHMS;
+  if (!allowed.includes(signatureAlgorithm)) {
+    throw new Error(`signature algorithm '${signatureAlgorithm}' is not allowed`);
+  }
+  const key = detachedPublicKey(publicKey);
+  // xml-crypto's RSA algorithms let Node.js pick the scheme from the key.
+  if (RSA_PKCS1_URIS.includes(signatureAlgorithm) && key.asymmetricKeyType !== 'rsa') {
+    return false;
+  }
+  const algorithm = new registry.SignatureAlgorithms[signatureAlgorithm]();
+  try {
+    return algorithm.verifySignature(Buffer.from(data) as unknown as string, key, signature) === true;
+  } catch {
+    return false;
+  }
+};
+
 export {
   signingAlgorithmFor,
   signDetached,
+  verifyDetached,
+  signatureContextOption,
+  signingContext,
+  MAX_SIGNATURE_CONTEXT_OCTETS,
   registerAlgorithms,
   SIGNATURE_CONTEXT_ALGORITHMS,
   XMLDSIG_MORE_2026_NS,

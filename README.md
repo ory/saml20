@@ -75,12 +75,14 @@ const profile = await saml.validate(parsed, {
 
 Verifies the XML signature on `xml` and returns the signed XML. Read the document from that return value, not from `xml`: only the signed content is covered. It throws when the signature is invalid or cannot be checked; a signature that does not verify fails with `invalid signature: the signature does not verify`. Pass either `publicKey` (one certificate, or several separated by commas for key rotation) or `thumbprint`, not both.
 
+The signature verified is the message's own: a `ds:Signature` inside `samlp:Extensions`, where a hybrid signer puts its post-quantum signature, is never selected. A message signed only inside `samlp:Extensions` is rejected with `invalid signature: no Signature element found`.
+
 `options` (optional) restricts which algorithms are accepted:
 
 - `allowedSignatureAlgorithms` — accepted `SignatureMethod` URIs.
 - `allowedHashAlgorithms` — accepted `DigestMethod` URIs.
 
-When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
+When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA384, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
 
 - `maxSignatureReferences` — maximum number of `Reference` elements accepted in the signature's `SignedInfo` (default 16). A SAML signature carries exactly one. The ceiling bounds the work `xml-crypto` does before it verifies `SignatureValue`: every Reference is canonicalized first, so an unbounded list is an unauthenticated CPU denial of service. A document over the ceiling is rejected with `invalid signature: SignedInfo declares N References; at most M are allowed`, before any canonicalization.
 - `signatureContext` — the context, a string (UTF-8) or a Buffer of at most 255 octets, that ML-DSA signatures are verified with. When it is given, a `SignatureContext` element in the signature must match it (`invalid signature: SignatureContext does not match the expected context`), and an ML-DSA signature without one is rejected unless the context is empty (`invalid signature: SignatureContext is missing`). When it is omitted, the `SignatureContext` content is used, or the empty context when there is none. Pass it whenever your application uses a context: otherwise the document chooses it.
@@ -114,13 +116,13 @@ var signedXml = saml.validateSignature(xml, publicKey, null, {
 | EC on P-521                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512`                            | SHA-512                     |
 | ML-DSA-44, ML-DSA-65 or ML-DSA-87              | `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44`, `#ml-dsa-65` or `#ml-dsa-87` | SHA-256, SHA-384 or SHA-512 |
 
-ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context. Verification follows section 3.3.17: the context comes from the `signatureContext` option when given, and from the `SignatureContext` element (in the `http://www.w3.org/2026/08/xmldsig-more#` namespace, inside `SignatureMethod`) otherwise. The element must be base64, at most 255 octets and appear at most once; it is only allowed with ML-DSA, and an element with that name in any other namespace is ignored. ML-DSA needs Node.js 24.8 or later.
+ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context unless `sign(xml, key, cert, xPath, { signatureContext })` names one. A non-empty context is written as a base64 `SignatureContext` element inside `SignatureMethod`, so it is signed too; other key types refuse a context. Verification follows section 3.3.17: the context comes from the `signatureContext` option when given, and from the `SignatureContext` element (in the `http://www.w3.org/2026/08/xmldsig-more#` namespace, inside `SignatureMethod`) otherwise. The element must be base64, at most 255 octets and appear at most once; it is only allowed with ML-DSA, and an element with that name in any other namespace is ignored. ML-DSA needs Node.js 24.8 or later.
 
 Any other key is refused with an error instead of producing a signature that verifiers would reject: Ed25519 and other key types, EC keys on other curves, and RSA-PSS keys whose restrictions the RSASSA-PSS URIs cannot express (an MGF1 hash that differs from the message hash, or a minimum salt longer than the digest).
 
 `saml.signingAlgorithmFor(privateKey)` returns `{ signatureAlgorithm, digestAlgorithm }` for a key without signing anything.
 
-`saml.signDetached(data, privateKey)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) PSS padding with a digest-length salt for RSASSA-PSS, and no pre-hash for ML-DSA.
+`saml.signDetached(data, privateKey, { signatureContext }?)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) PSS padding with a digest-length salt for RSASSA-PSS, and no pre-hash for ML-DSA. `signatureContext` is the ML-DSA context, as for `sign()`; the verifier must use the same one.
 
 For the HTTP-Redirect binding (SAML bindings, section 3.4.4.1), the signature covers the query string `SAMLRequest=...&RelayState=...&SigAlg=...`, leaving out `RelayState` when there is none. `SAMLRequest` is the request XML compressed with raw DEFLATE (no zlib header), then base64-encoded, then URL-encoded. The XML itself is not signed in this binding, so call `request()` without `signingKey`. Parameters already in the SSO URL, such as `?tenant=example`, stay in the URL but are not signed:
 
@@ -135,6 +137,54 @@ const { signature } = saml.signDetached(query, privateKey);
 const url = new URL(ssoUrl);
 const existing = url.search.slice(1);
 url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURIComponent(signature)}`;
+```
+
+`saml.verifyDetached(data, signature, signatureAlgorithm, publicKey, options?)` is the counterpart: it verifies a base64 `signature` over `data` with the algorithm `signatureAlgorithm` names, and returns `true` or `false`. `publicKey` is a certificate (PEM or bare base64), a public key PEM or a `KeyObject`. It throws when the algorithm is not implemented or not allowed (`signature algorithm '<uri>' is not supported` or `... is not allowed`) and when the key cannot be read. A signature never verifies with a key of another type than the URI names, so an EC certificate does not verify a signature labelled `rsa-sha256`.
+
+`options`:
+
+- `allowedSignatureAlgorithms` — accepted signature algorithm URIs. When omitted, every algorithm in the table above is accepted, and RSA-SHA384 and RSA-SHA512; RSA-SHA1 is accepted only when this list names it.
+- `signatureContext` — the context ML-DSA signatures are verified with, as for `validateSignature`. Defaults to the empty context.
+
+To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` (or `SAMLResponse`), `RelayState` when present and `SigAlg`, in that order. Refuse a query that repeats one of these parameters, then URL-decode only `SigAlg` and `Signature`:
+
+```javascript
+const raw = new Map();
+for (const pair of rawQuery.split('&')) {
+  const [name] = pair.split('=', 1);
+  if (raw.has(name)) {
+    throw new Error(`${name} is repeated`);
+  }
+  raw.set(name, pair.slice(name.length + 1));
+}
+const signed = ['SAMLRequest', 'RelayState', 'SigAlg']
+  .filter((name) => raw.has(name))
+  .map((name) => `${name}=${raw.get(name)}`)
+  .join('&');
+const valid = saml.verifyDetached(
+  signed,
+  decodeURIComponent(raw.get('Signature')),
+  decodeURIComponent(raw.get('SigAlg')),
+  certificate
+);
+```
+
+### Algorithms in generated metadata
+
+`createIdPMetadataXML()` and `createSPMetadataXML()` take `signingMethods` and `digestMethods`, the signature and digest algorithm URIs the entity verifies, most preferred first. They are written as `alg:SigningMethod` and `alg:DigestMethod` in the role descriptor's `md:Extensions`, as in the [SAML V2.0 Metadata Profile for Algorithm Support](https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-metadata-algsupport-v1.0-cs01.html). A peer that follows the profile signs with the first algorithm it supports, and may treat the list as required, so list only algorithms your verifier's allowlist accepts. A URI this library cannot verify is refused. Without them, no `md:Extensions` is written.
+
+```javascript
+const metadata = saml.createSPMetadataXML({
+  entityId,
+  publicKeyString,
+  acsUrl,
+  encryption: true,
+  signingMethods: [
+    'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256',
+    'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+  ],
+  digestMethods: ['http://www.w3.org/2001/04/xmlenc#sha256'],
+});
 ```
 
 ## Upgrading: the signature algorithm follows the key

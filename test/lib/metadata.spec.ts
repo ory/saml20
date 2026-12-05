@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert';
 import { parseMetadata, createIdPMetadataXML, createSPMetadataXML } from '../../lib/metadata';
 import type { ParsedMetadata, ParseMetadataOptions } from '../../lib/metadata';
-import { doctypeNotAllowedError, thumbprint } from '../../lib/utils';
+import { doctypeNotAllowedError, parseFromString, thumbprint } from '../../lib/utils';
 import { stripCertHeaderAndFooter } from '../../lib/cert';
 import { METADATA_NS } from '../../lib/constants';
 import fs from 'fs';
@@ -312,6 +312,84 @@ describe('metadata.ts', function () {
     });
 
     assert(!res.includes('AuthnRequestsSigned'));
+  });
+
+  describe('algorithm support (sstc-saml-metadata-algsupport-v1.0)', function () {
+    const ALG_NS = 'urn:oasis:names:tc:SAML:metadata:algsupport';
+    const ML_DSA_65 = 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65';
+    const ECDSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384';
+    const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+    const SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#sha384';
+    const SHA256 = 'http://www.w3.org/2001/04/xmlenc#sha256';
+    const cert = fs.readFileSync('./test/assets/certificates/testIdpCert.crt').toString();
+    const algorithms = {
+      signingMethods: [ML_DSA_65, ECDSA_SHA384, RSA_SHA256],
+      digestMethods: [SHA384, SHA256],
+    };
+
+    const generated = {
+      IDPSSODescriptor: (options = {}) =>
+        createIdPMetadataXML({
+          ssoUrl: 'http://localhost:4000/api/saml/sso',
+          entityId: 'https://saml.example.com/entityid',
+          x509cert: cert,
+          wantAuthnRequestsSigned: false,
+          ...options,
+        }),
+      SPSSODescriptor: (options = {}) =>
+        createSPMetadataXML({
+          acsUrl: 'http://localhost:4000/api/saml/sso',
+          entityId: 'https://saml.example.com/entityid',
+          publicKeyString: cert,
+          encryption: true,
+          ...options,
+        }),
+    };
+
+    for (const [role, create] of Object.entries(generated)) {
+      it(`lists the algorithms in order in the ${role}'s Extensions`, async function () {
+        const xml = create(algorithms);
+        const doc = parseFromString(xml);
+        const descriptor = doc.getElementsByTagNameNS(METADATA_NS, role)[0];
+        const children = Array.from(descriptor.childNodes).filter(
+          (node) => node.nodeType === 1
+        ) as unknown as Element[];
+        assert.strictEqual(children[0].namespaceURI, METADATA_NS);
+        assert.strictEqual(children[0].localName, 'Extensions');
+        const listed = Array.from(children[0].childNodes)
+          .filter((node) => node.nodeType === 1)
+          .map((node) => {
+            const element = node as unknown as Element;
+            assert.strictEqual(element.namespaceURI, ALG_NS);
+            return `${element.localName} ${element.getAttribute('Algorithm')}`;
+          });
+        assert.deepStrictEqual(listed, [
+          `DigestMethod ${SHA384}`,
+          `DigestMethod ${SHA256}`,
+          `SigningMethod ${ML_DSA_65}`,
+          `SigningMethod ${ECDSA_SHA384}`,
+          `SigningMethod ${RSA_SHA256}`,
+        ]);
+        assert.strictEqual(doc.getElementsByTagNameNS(ALG_NS, 'SigningMethod').length, 3);
+        assert.strictEqual((await parseMetadata(xml, {})).publicKey, stripCertHeaderAndFooter(cert));
+      });
+
+      it(`writes no Extensions in the ${role} without algorithms`, function () {
+        assert(!create().includes('Extensions'));
+        assert(!create({ signingMethods: [], digestMethods: [] }).includes('Extensions'));
+      });
+
+      it(`refuses an algorithm this library cannot verify in the ${role}`, function () {
+        for (const uri of ['http://www.w3.org/2000/09/xmldsig#hmac-sha1', 'urn:unknown', 'constructor']) {
+          assert.throws(() => create({ signingMethods: [uri] }), {
+            message: `Unsupported signing method '${uri}'`,
+          });
+          assert.throws(() => create({ digestMethods: [uri] }), {
+            message: `Unsupported digest method '${uri}'`,
+          });
+        }
+      });
+    }
   });
 
   it('saml MetaData validateNameIDFormat not ok', async function () {

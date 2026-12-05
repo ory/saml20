@@ -4,6 +4,8 @@ import type { XmlValue } from './xml';
 import { ensurePemArmor, stripCertHeaderAndFooter } from './cert';
 
 import crypto from 'crypto';
+import { SignedXml } from 'xml-crypto';
+import { registerAlgorithms } from './algorithms';
 import { METADATA_NS, PROTOCOL_NS, XMLDSIG_NS } from './constants';
 
 type ParseMetadataOptions = {
@@ -175,19 +177,58 @@ const parseMetadata = async (
   return ret;
 };
 
+const ALGSUPPORT_NS = 'urn:oasis:names:tc:SAML:metadata:algsupport';
+
+/**
+ * The signature and digest algorithm URIs an entity verifies, most preferred
+ * first, advertised as in SAML V2.0 Metadata Profile for Algorithm Support.
+ */
+type AlgorithmSupport = {
+  signingMethods?: string[];
+  digestMethods?: string[];
+};
+
+const algorithmSupportExtensions = ({ signingMethods = [], digestMethods = [] }: AlgorithmSupport) => {
+  const registry = new SignedXml();
+  registerAlgorithms(registry);
+  for (const uri of signingMethods) {
+    if (!Object.prototype.hasOwnProperty.call(registry.SignatureAlgorithms, uri)) {
+      throw new Error(`Unsupported signing method '${uri}'`);
+    }
+  }
+  for (const uri of digestMethods) {
+    if (!Object.prototype.hasOwnProperty.call(registry.HashAlgorithms, uri)) {
+      throw new Error(`Unsupported digest method '${uri}'`);
+    }
+  }
+  if (signingMethods.length === 0 && digestMethods.length === 0) {
+    return {};
+  }
+  const listed = (uris: string[]) => uris.map((uri) => ({ '@Algorithm': uri }));
+  return {
+    'md:Extensions': {
+      '@xmlns:alg': ALGSUPPORT_NS,
+      ...(digestMethods.length > 0 ? { 'alg:DigestMethod': listed(digestMethods) } : {}),
+      ...(signingMethods.length > 0 ? { 'alg:SigningMethod': listed(signingMethods) } : {}),
+    },
+  };
+};
+
 const createIdPMetadataXML = ({
   ssoUrl,
   sloUrl,
   entityId,
   x509cert,
   wantAuthnRequestsSigned,
+  signingMethods,
+  digestMethods,
 }: {
   ssoUrl: string;
   sloUrl?: string;
   entityId: string;
   x509cert: string;
   wantAuthnRequestsSigned: boolean;
-}): string => {
+} & AlgorithmSupport): string => {
   x509cert = stripCertHeaderAndFooter(x509cert);
 
   const today = new Date();
@@ -199,6 +240,7 @@ const createIdPMetadataXML = ({
       'md:IDPSSODescriptor': {
         '@WantAuthnRequestsSigned': wantAuthnRequestsSigned,
         '@protocolSupportEnumeration': PROTOCOL_NS,
+        ...algorithmSupportExtensions({ signingMethods, digestMethods }),
         'md:KeyDescriptor': {
           '@use': 'signing',
           'ds:KeyInfo': {
@@ -257,13 +299,15 @@ const createSPMetadataXML = ({
   acsUrl,
   encryption,
   authnRequestsSigned = false,
+  signingMethods,
+  digestMethods,
 }: {
   entityId: string;
   publicKeyString: string;
   acsUrl: string;
   encryption: boolean;
   authnRequestsSigned?: boolean;
-}): string => {
+} & AlgorithmSupport): string => {
   // Like createIdPMetadataXML, accept a PEM string: X509Certificate must carry
   // only the base64 body, not the BEGIN/END lines.
   const x509cert = stripCertHeaderAndFooter(publicKeyString);
@@ -306,6 +350,7 @@ const createSPMetadataXML = ({
       'md:SPSSODescriptor': {
         ...(authnRequestsSigned ? { '@AuthnRequestsSigned': true } : {}),
         '@protocolSupportEnumeration': PROTOCOL_NS,
+        ...algorithmSupportExtensions({ signingMethods, digestMethods }),
         'md:KeyDescriptor': keyDescriptor,
         'md:NameIDFormat': {
           '#text': 'urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress',
@@ -323,4 +368,4 @@ const createSPMetadataXML = ({
 };
 
 export { parseMetadata, createIdPMetadataXML, createSPMetadataXML, SP_ENCRYPTION_ALGORITHMS };
-export type { ParseMetadataOptions, ParsedMetadata, MetadataEndpoints };
+export type { ParseMetadataOptions, ParsedMetadata, MetadataEndpoints, AlgorithmSupport };
