@@ -106,6 +106,7 @@ const validate = async (
     allowedSignatureAlgorithms: options.allowedSignatureAlgorithms,
     allowedHashAlgorithms: options.allowedHashAlgorithms,
     maxSignatureReferences: options.maxSignatureReferences,
+    signatureContext: options.signatureContext,
   };
 
   // parseFromString reports a multi-rooted document as multiRootedXMLError.

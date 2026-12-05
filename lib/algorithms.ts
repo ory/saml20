@@ -23,6 +23,12 @@ const DIGEST_LENGTHS: Record<Digest, number> = { sha256: 32, sha384: 48, sha512:
 
 const isDigest = (hash: string): hash is Digest => hash in DIGEST_LENGTHS;
 
+// draft-eastlake-rfc9231bis-xmlsec-uris, section 3.3.15.
+const XMLDSIG_MORE_2026_NS = 'http://www.w3.org/2026/08/xmldsig-more#';
+const ML_DSA_NAMESPACE = XMLDSIG_MORE_2026_NS;
+const ML_DSA_PARAMETER_SETS = ['ml-dsa-44', 'ml-dsa-65', 'ml-dsa-87'] as const;
+type MlDsaParameterSet = (typeof ML_DSA_PARAMETER_SETS)[number];
+
 const DIGEST_URIS: Record<Digest, string> = {
   sha256: 'http://www.w3.org/2001/04/xmlenc#sha256',
   // RFC 6931, section 2.1.3.
@@ -35,6 +41,22 @@ const ECDSA_BY_CURVE: Record<string, { signatureAlgorithm: string; digest: Diges
   secp384r1: { signatureAlgorithm: ECDSA_SHA384, digest: 'sha384' },
   secp521r1: { signatureAlgorithm: ECDSA_SHA512, digest: 'sha512' },
 };
+
+// The Reference digest follows the parameter set's security category.
+const ML_DSA_DIGEST: Record<MlDsaParameterSet, Digest> = {
+  'ml-dsa-44': 'sha256',
+  'ml-dsa-65': 'sha384',
+  'ml-dsa-87': 'sha512',
+};
+
+// The implemented algorithms that take a context, which the draft (section
+// 3.3.17) lets a SignatureContext accompany.
+const SIGNATURE_CONTEXT_ALGORITHMS: readonly string[] = ML_DSA_PARAMETER_SETS.map(
+  (parameterSet) => ML_DSA_NAMESPACE + parameterSet
+);
+
+const isMlDsa = (type: string | undefined): type is MlDsaParameterSet =>
+  (ML_DSA_PARAMETER_SETS as readonly string[]).includes(type ?? '');
 
 export interface SigningAlgorithm {
   /** The SignatureMethod Algorithm URI. */
@@ -80,8 +102,8 @@ const rsaPssAlgorithm = (details: crypto.AsymmetricKeyDetails | undefined): Sign
  * The signature and digest algorithms used to sign with `key`, a PEM private
  * key. RSA keys sign with RSA-SHA256; RSA-PSS keys sign with RSASSA-PSS on
  * the key's hash (SHA-256 when unrestricted); EC keys on P-256, P-384 and
- * P-521 sign with ECDSA and the hash matching the curve. Any other key type
- * throws.
+ * P-521 sign with ECDSA and the hash matching the curve; ML-DSA keys sign
+ * with ML-DSA. Any other key type throws.
  */
 const signingAlgorithmFor = (key: string | crypto.KeyObject): SigningAlgorithm => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
@@ -102,6 +124,13 @@ const signingAlgorithmFor = (key: string | crypto.KeyObject): SigningAlgorithm =
       throw new Error(`Unsupported signing key: EC curve '${curve}' is not one of P-256, P-384 or P-521`);
     }
     return { signatureAlgorithm: ecdsa.signatureAlgorithm, digestAlgorithm: DIGEST_URIS[ecdsa.digest] };
+  }
+
+  if (isMlDsa(type)) {
+    return {
+      signatureAlgorithm: ML_DSA_NAMESPACE + type,
+      digestAlgorithm: DIGEST_URIS[ML_DSA_DIGEST[type]],
+    };
   }
 
   throw new Error(`Unsupported signing key type '${type}'`);
@@ -186,6 +215,39 @@ class RsaPssSignature implements SignatureAlgorithm {
   }
 }
 
+// Pure ML-DSA over the canonical SignedInfo, with the context named by the
+// SignatureMethod's SignatureContext (empty when there is none).
+class MlDsaSignature implements SignatureAlgorithm {
+  constructor(
+    private readonly parameterSet: MlDsaParameterSet,
+    private readonly context?: Buffer
+  ) {}
+
+  getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
+    const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
+    const key = asKeyObject(privateKey, crypto.createPrivateKey);
+    return crypto.sign(null, data as NodeJS.ArrayBufferView, key).toString('base64');
+  }
+
+  verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
+    const keyObject = asKeyObject(key, crypto.createPublicKey);
+    const publicKey = keyObject.type === 'public' ? keyObject : crypto.createPublicKey(keyObject);
+    if (publicKey.asymmetricKeyType !== this.parameterSet) {
+      return false;
+    }
+    return crypto.verify(
+      null,
+      Buffer.from(material),
+      { key: publicKey, context: this.context },
+      Buffer.from(signatureValue, 'base64')
+    );
+  }
+
+  getAlgorithmName(): string {
+    return ML_DSA_NAMESPACE + this.parameterSet;
+  }
+}
+
 class Sha384 implements HashAlgorithm {
   getHash(xml: string): string {
     return crypto.createHash('sha384').update(xml, 'utf8').digest('base64');
@@ -224,12 +286,29 @@ const ADDED_SIGNATURE_ALGORITHMS: Record<string, new () => SignatureAlgorithm> =
   ),
 };
 
+const mlDsaAlgorithms = (context?: Buffer) =>
+  Object.fromEntries(
+    ML_DSA_PARAMETER_SETS.map((parameterSet) => [
+      ML_DSA_NAMESPACE + parameterSet,
+      class extends MlDsaSignature {
+        constructor() {
+          super(parameterSet, context);
+        }
+      },
+    ])
+  );
+
 /**
- * Add the algorithms xml-crypto does not ship (ECDSA, RSASSA-PSS on SHA-384
- * and SHA-512, and the SHA-384 digest) to a SignedXml instance's registries.
+ * Add the algorithms xml-crypto does not ship (ECDSA, ML-DSA, RSASSA-PSS on
+ * SHA-384 and SHA-512, and the SHA-384 digest) to a SignedXml instance's
+ * registries. `context` is the ML-DSA context to verify with.
  */
-const registerAlgorithms = (signed: SignedXml) => {
-  signed.SignatureAlgorithms = { ...signed.SignatureAlgorithms, ...ADDED_SIGNATURE_ALGORITHMS };
+const registerAlgorithms = (signed: SignedXml, { context }: { context?: Buffer } = {}) => {
+  signed.SignatureAlgorithms = {
+    ...signed.SignatureAlgorithms,
+    ...ADDED_SIGNATURE_ALGORITHMS,
+    ...mlDsaAlgorithms(context),
+  };
   signed.HashAlgorithms = { ...signed.HashAlgorithms, [DIGEST_URIS.sha384]: Sha384 };
 };
 
@@ -252,4 +331,13 @@ const signDetached = (
   return { signatureAlgorithm, signature: algorithm.getSignature(Buffer.from(data), pem) };
 };
 
-export { signingAlgorithmFor, signDetached, registerAlgorithms, ECDSA_SHA256, ECDSA_SHA384, ECDSA_SHA512 };
+export {
+  signingAlgorithmFor,
+  signDetached,
+  registerAlgorithms,
+  SIGNATURE_CONTEXT_ALGORITHMS,
+  XMLDSIG_MORE_2026_NS,
+  ECDSA_SHA256,
+  ECDSA_SHA384,
+  ECDSA_SHA512,
+};

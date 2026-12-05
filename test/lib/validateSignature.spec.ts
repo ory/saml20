@@ -803,3 +803,114 @@ describe('validateSignature.ts - thumbprint uses the KeyInfo of the signature be
     );
   });
 });
+
+describe('validateSignature.ts - ML-DSA documents from another implementation', function () {
+  const asset = (name: string) => fs.readFileSync(`./test/assets/${name}`).toString();
+  const cert = asset('certificates/mldsa65Cert.crt');
+  const plain = asset('mldsa65-signed-by-cryptography.xml');
+  const withContext = asset('mldsa65-signed-with-context.xml');
+  const withoutElement = asset('mldsa65-context-without-element.xml');
+  const foreignElement = asset('mldsa65-foreign-signature-context.xml');
+  const signatureContext = 'saml20 test context';
+  const encodedContext = Buffer.from(signatureContext).toString('base64');
+
+  it('verifies a signature made with the empty context', function () {
+    assert(validateSignature(plain, cert, null));
+  });
+
+  it('verifies with the context the application expects', function () {
+    assert(validateSignature(withContext, cert, null, { signatureContext }));
+    assert(validateSignature(withContext, cert, null, { signatureContext: Buffer.from(signatureContext) }));
+  });
+
+  it('uses the SignatureContext when the application supplies no context', function () {
+    assert(validateSignature(withContext, cert, null));
+  });
+
+  it('does not take the context from the document when the application supplies one', function () {
+    for (const other of ['another context', '']) {
+      assert.throws(() => validateSignature(withContext, cert, null, { signatureContext: other }), {
+        message: 'invalid signature: SignatureContext does not match the expected context',
+      });
+    }
+  });
+
+  it('rejects an ML-DSA signature without SignatureContext when the application supplies a context', function () {
+    assert.throws(() => validateSignature(withoutElement, cert, null, { signatureContext }), {
+      message: 'invalid signature: SignatureContext is missing',
+    });
+    assert.throws(() => validateSignature(withoutElement, cert, null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('accepts the absent SignatureContext when the application supplies the empty context', function () {
+    assert(validateSignature(plain, cert, null, { signatureContext: '' }));
+  });
+
+  it('does not require SignatureContext for an algorithm that takes no context', function () {
+    const rsaCert = fs.readFileSync('./test/assets/certificates/testIdpCert.crt').toString();
+    const signed = sign(
+      plain.replace(/<Signature[\s\S]*<\/Signature>/, ''),
+      fs.readFileSync('./test/assets/certificates/testIdpKey.pem').toString(),
+      rsaCert,
+      '/*[local-name(.)="Assertion"]'
+    );
+    assert(validateSignature(signed, rsaCert, null, { signatureContext }));
+  });
+
+  it('ignores an element named SignatureContext in another namespace', function () {
+    assert(validateSignature(foreignElement, cert, null));
+    assert.throws(() => validateSignature(foreignElement, cert, null, { signatureContext }), {
+      message: 'invalid signature: SignatureContext is missing',
+    });
+  });
+
+  it('rejects a SignatureContext longer than 255 octets', function () {
+    const long = withContext.replace(encodedContext, Buffer.alloc(256, 'a').toString('base64'));
+    assert.throws(() => validateSignature(long, cert, null, { signatureContext }), {
+      message: 'invalid signature: SignatureContext is longer than 255 octets',
+    });
+  });
+
+  it('rejects a SignatureContext that is not base64', function () {
+    const invalid = withContext.replace(encodedContext, 'not base64!');
+    assert.throws(() => validateSignature(invalid, cert, null, { signatureContext }), {
+      message: 'invalid signature: SignatureContext is not valid base64',
+    });
+  });
+
+  it('rejects more than one SignatureContext', function () {
+    const element = /<dsig-more26:SignatureContext[^>]*>[^<]*<\/dsig-more26:SignatureContext>/.exec(
+      withContext
+    )![0];
+    const twice = withContext.replace(element, element + element);
+    assert.throws(() => validateSignature(twice, cert, null, { signatureContext }), {
+      message: 'invalid signature: more than one SignatureContext',
+    });
+  });
+
+  it('rejects a SignatureContext with an algorithm that takes no context', function () {
+    const ecdsaCert = fs.readFileSync('./test/assets/certificates/ecdsaP256Cert.crt').toString();
+    const signed = sign(
+      plain.replace(/<Signature[\s\S]*<\/Signature>/, ''),
+      fs.readFileSync('./test/assets/certificates/ecdsaP256Key.pem').toString(),
+      ecdsaCert,
+      '/*[local-name(.)="Assertion"]'
+    );
+    const withElement = signed.replace(
+      /(<SignatureMethod Algorithm="[^"]+")\/>/,
+      `$1><dsig-more26:SignatureContext xmlns:dsig-more26="http://www.w3.org/2026/08/xmldsig-more#">${encodedContext}</dsig-more26:SignatureContext></SignatureMethod>`
+    );
+    assert.throws(() => validateSignature(withElement, ecdsaCert, null), {
+      message:
+        "invalid signature: SignatureContext is not allowed with 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256'",
+    });
+  });
+
+  it('refuses an expected context longer than 255 octets', function () {
+    assert.throws(() => validateSignature(plain, cert, null, { signatureContext: 'a'.repeat(256) }), {
+      message: 'signatureContext must be at most 255 octets',
+    });
+  });
+});

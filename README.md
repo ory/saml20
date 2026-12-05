@@ -32,6 +32,7 @@ Verifies a SAML Response (or a lone Assertion) and resolves with the user's prof
 - `bypassExpiration` (optional). This flag indicates expiration validation bypass (useful for testing, not recommended in production environments);
 - `allowedSignatureAlgorithms` / `allowedHashAlgorithms` (optional). Algorithm allowlists forwarded to `validateSignature`, see below.
 - `maxSignatureReferences` (optional). Ceiling on `SignedInfo/Reference` elements, forwarded to `validateSignature`, see below.
+- `signatureContext` (optional). The ML-DSA context, forwarded to `validateSignature`, see below.
 - `reportEncryption` (optional). When the assertion was encrypted, return how in `profile.encryption`: `dataAlgorithm` and `keyTransportAlgorithm`, the `EncryptionMethod` algorithm URIs of the `EncryptedData` and the `EncryptedKey`, and `signaturePlacement`, which is `response` when the signature verifies over the response as received, encrypted assertion included, and `assertion_only` when it verifies only once the assertion is decrypted. It describes the assertion that validated, and is left out when that assertion was not encrypted or another assertion in the response makes it uncertain which one was decrypted. It does not change which responses validate. A response with both its assertion and the `Response` signed costs one more signature verification.
 
 ```javascript
@@ -79,9 +80,10 @@ Verifies the XML signature on `xml` and returns the signed XML. Read the documen
 - `allowedSignatureAlgorithms` — accepted `SignatureMethod` URIs.
 - `allowedHashAlgorithms` — accepted `DigestMethod` URIs.
 
-When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
+When an allowlist is omitted, every algorithm this library can verify is accepted: RSA-SHA1, RSA-SHA256, RSA-SHA512, RSASSA-PSS with SHA-256, SHA-384 or SHA-512 (`sha256-rsa-MGF1`, `sha384-rsa-MGF1`, `sha512-rsa-MGF1`), ECDSA-SHA256, ECDSA-SHA384 and ECDSA-SHA512, and ML-DSA-44, ML-DSA-65 and ML-DSA-87 signatures, and SHA-1, SHA-256, SHA-384 and SHA-512 digests. When one is given, a document using any other algorithm is rejected; an empty list rejects everything.
 
 - `maxSignatureReferences` — maximum number of `Reference` elements accepted in the signature's `SignedInfo` (default 16). A SAML signature carries exactly one. The ceiling bounds the work `xml-crypto` does before it verifies `SignatureValue`: every Reference is canonicalized first, so an unbounded list is an unauthenticated CPU denial of service. A document over the ceiling is rejected with `invalid signature: SignedInfo declares N References; at most M are allowed`, before any canonicalization.
+- `signatureContext` — the context, a string (UTF-8) or a Buffer of at most 255 octets, that ML-DSA signatures are verified with. When it is given, a `SignatureContext` element in the signature must match it (`invalid signature: SignatureContext does not match the expected context`), and an ML-DSA signature without one is rejected unless the context is empty (`invalid signature: SignatureContext is missing`). When it is omitted, the `SignatureContext` content is used, or the empty context when there is none. Pass it whenever your application uses a context: otherwise the document chooses it.
 
 ```javascript
 var saml = require('@boxyhq/saml20').default;
@@ -102,20 +104,23 @@ var signedXml = saml.validateSignature(xml, publicKey, null, {
 
 `sign()`, `createSAMLResponse()` and a signed `request()` pick the signature algorithm from the type of the signing key:
 
-| Signing key                                    | SignatureMethod                                                                | DigestMethod       |
-| ---------------------------------------------- | ------------------------------------------------------------------------------ | ------------------ |
-| RSA                                            | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`                            | SHA-256            |
-| RSA-PSS, unrestricted or restricted to SHA-256 | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1`                       | SHA-256            |
-| RSA-PSS restricted to SHA-384 or SHA-512       | `http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1` or `#sha512-rsa-MGF1` | SHA-384 or SHA-512 |
-| EC on P-256                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`                          | SHA-256            |
-| EC on P-384                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384`                          | SHA-384            |
-| EC on P-521                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512`                          | SHA-512            |
+| Signing key                                    | SignatureMethod                                                                  | DigestMethod                |
+| ---------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------- |
+| RSA                                            | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`                              | SHA-256                     |
+| RSA-PSS, unrestricted or restricted to SHA-256 | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1`                         | SHA-256                     |
+| RSA-PSS restricted to SHA-384 or SHA-512       | `http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1` or `#sha512-rsa-MGF1`   | SHA-384 or SHA-512          |
+| EC on P-256                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`                            | SHA-256                     |
+| EC on P-384                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384`                            | SHA-384                     |
+| EC on P-521                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512`                            | SHA-512                     |
+| ML-DSA-44, ML-DSA-65 or ML-DSA-87              | `http://www.w3.org/2026/08/xmldsig-more#ml-dsa-44`, `#ml-dsa-65` or `#ml-dsa-87` | SHA-256, SHA-384 or SHA-512 |
+
+ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context. Verification follows section 3.3.17: the context comes from the `signatureContext` option when given, and from the `SignatureContext` element (in the `http://www.w3.org/2026/08/xmldsig-more#` namespace, inside `SignatureMethod`) otherwise. The element must be base64, at most 255 octets and appear at most once; it is only allowed with ML-DSA, and an element with that name in any other namespace is ignored. ML-DSA needs Node.js 24.8 or later.
 
 Any other key is refused with an error instead of producing a signature that verifiers would reject: Ed25519 and other key types, EC keys on other curves, and RSA-PSS keys whose restrictions the RSASSA-PSS URIs cannot express (an MGF1 hash that differs from the message hash, or a minimum salt longer than the digest).
 
 `saml.signingAlgorithmFor(privateKey)` returns `{ signatureAlgorithm, digestAlgorithm }` for a key without signing anything.
 
-`saml.signDetached(data, privateKey)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) and PSS padding with a digest-length salt for RSASSA-PSS.
+`saml.signDetached(data, privateKey)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) PSS padding with a digest-length salt for RSASSA-PSS, and no pre-hash for ML-DSA.
 
 For the HTTP-Redirect binding (SAML bindings, section 3.4.4.1), the signature covers the query string `SAMLRequest=...&RelayState=...&SigAlg=...`, leaving out `RelayState` when there is none. `SAMLRequest` is the request XML compressed with raw DEFLATE (no zlib header), then base64-encoded, then URL-encoded. The XML itself is not signed in this binding, so call `request()` without `signingKey`. Parameters already in the SSO URL, such as `?tenant=example`, stay in the URL but are not signed:
 
@@ -134,11 +139,13 @@ url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURICom
 
 ## Upgrading: the signature algorithm follows the key
 
+This version requires Node.js 24.8 or later, for ML-DSA in `node:crypto`.
+
 RSA keys sign exactly as before. EC and RSA-PSS keys did not: earlier versions labelled every signature `rsa-sha256`, which means PKCS#1 v1.5, even when the key made an ECDSA or RSASSA-PSS signature. Verifiers that follow the URI rejected those signatures; this library accepted them only because Node.js picks the scheme from the key. They are now labelled with the URI that matches the signature, and ECDSA signatures use the `r || s` encoding XML Signature requires.
 
-Upgrade the receivers before the signers. A receiver needs to verify the new URIs before it gets signatures from an upgraded EC or RSA-PSS signer:
+Upgrade the receivers before the signers. A receiver needs to verify the new URIs before it gets signatures from an upgraded EC, RSA-PSS or ML-DSA signer:
 
-- A receiver on an earlier version of this library rejects ECDSA and the SHA-384 and SHA-512 RSASSA-PSS URIs. It accepts `sha256-rsa-MGF1` unless its allowlist leaves it out.
+- A receiver on an earlier version of this library rejects ECDSA, ML-DSA and the SHA-384 and SHA-512 RSASSA-PSS URIs. It accepts `sha256-rsa-MGF1` unless its allowlist leaves it out.
 - A receiver that passes `allowedSignatureAlgorithms` or `allowedHashAlgorithms` must add the URIs its signers will use, such as `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`, or `http://www.w3.org/2001/04/xmldsig-more#sha384` for P-384 and SHA-384 RSA-PSS keys.
 
 Signatures made with the old `rsa-sha256` label by an EC or RSA-PSS key still verify, so upgraded receivers keep working with signers that have not upgraded yet.

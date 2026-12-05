@@ -3,7 +3,7 @@ import { select } from 'xpath';
 import { parseFromString, thumbprint } from './utils';
 import { certToPEM } from './cert';
 import { XMLDSIG_NS } from './constants';
-import { registerAlgorithms } from './algorithms';
+import { registerAlgorithms, SIGNATURE_CONTEXT_ALGORITHMS, XMLDSIG_MORE_2026_NS } from './algorithms';
 
 /**
  * Optional constraints applied while verifying an XML signature.
@@ -38,6 +38,14 @@ export interface ValidateSignatureOptions {
    * CPU before any key is consulted (CWE-407).
    */
   maxSignatureReferences?: number;
+  /**
+   * The context ML-DSA signatures are verified with: a UTF-8 string or bytes,
+   * at most 255 octets. When given, a `SignatureContext` carried in the
+   * signature must match it, and may be absent only if it is empty. When
+   * omitted, the carried `SignatureContext` is used, or the empty context when
+   * there is none.
+   */
+  signatureContext?: string | Buffer;
 }
 
 /**
@@ -130,6 +138,64 @@ const childElements = (node: Node, localName: string): Element[] => {
   return matches;
 };
 
+const MAX_SIGNATURE_CONTEXT_OCTETS = 255;
+
+const expectedSignatureContext = (signatureContext: string | Buffer | undefined): Buffer | undefined => {
+  if (signatureContext === undefined) {
+    return undefined;
+  }
+  const context = Buffer.from(signatureContext);
+  if (context.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+    throw new Error(`signatureContext must be at most ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`);
+  }
+  return context;
+};
+
+// The context to verify with, following draft-eastlake-rfc9231bis-xmlsec-uris,
+// section 3.3.17: the application's context when it supplies one, which a
+// SignatureContext must then match and may only omit when that context is
+// empty; otherwise the SignatureContext content, or the empty context.
+const signatureContextFor = (signature: Node, expected: Buffer | undefined): Buffer => {
+  const methods = childElements(signature, 'SignedInfo').flatMap((signedInfo) =>
+    childElements(signedInfo, 'SignatureMethod')
+  );
+  const contexts = methods.flatMap((method) =>
+    childElements(method, 'SignatureContext')
+      .filter((element) => element.namespaceURI === XMLDSIG_MORE_2026_NS)
+      .map((element) => ({ element, algorithm: method.getAttribute('Algorithm') ?? '' }))
+  );
+  if (contexts.length > 1) {
+    throw new Error('invalid signature: more than one SignatureContext');
+  }
+  if (contexts.length === 0) {
+    const takesContext = methods.some((method) =>
+      SIGNATURE_CONTEXT_ALGORITHMS.includes(method.getAttribute('Algorithm') ?? '')
+    );
+    if (expected && expected.length > 0 && takesContext) {
+      throw new Error('invalid signature: SignatureContext is missing');
+    }
+    return expected ?? Buffer.alloc(0);
+  }
+  const [{ element, algorithm }] = contexts;
+  if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(algorithm)) {
+    throw new Error(`invalid signature: SignatureContext is not allowed with '${algorithm}'`);
+  }
+  const encoded = (element.textContent ?? '').replace(/\s/g, '');
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new Error('invalid signature: SignatureContext is not valid base64');
+  }
+  const carried = Buffer.from(encoded, 'base64');
+  if (carried.length > MAX_SIGNATURE_CONTEXT_OCTETS) {
+    throw new Error(
+      `invalid signature: SignatureContext is longer than ${MAX_SIGNATURE_CONTEXT_OCTETS} octets`
+    );
+  }
+  if (expected && !carried.equals(expected)) {
+    throw new Error('invalid signature: SignatureContext does not match the expected context');
+  }
+  return carried;
+};
+
 // Count the Reference children of the signature's SignedInfo children by
 // walking the DOM. Equivalent to the XPath
 // "./*[local-name(.)='SignedInfo']/*[local-name(.)='Reference']", but linear:
@@ -193,7 +259,8 @@ const hasValidSignature = (
     idAttribute: 'AssertionID',
   });
 
-  registerAlgorithms(signed);
+  const context = signatureContextFor(signature, expectedSignatureContext(options?.signatureContext));
+  registerAlgorithms(signed, { context: context.length > 0 ? context : undefined });
   applyAlgorithmAllowlists(signed, options);
 
   assertBoundedReferences(signature, options);
