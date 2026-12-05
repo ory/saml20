@@ -167,6 +167,24 @@ const valid = saml.verifyDetached(
 );
 ```
 
+### Algorithms in generated metadata
+
+`createIdPMetadataXML()` and `createSPMetadataXML()` take `signingMethods` and `digestMethods`, the signature and digest algorithm URIs the entity verifies, most preferred first. They are written as `alg:SigningMethod` and `alg:DigestMethod` in the role descriptor's `md:Extensions`, as in the [SAML V2.0 Metadata Profile for Algorithm Support](https://docs.oasis-open.org/security/saml/Post2.0/sstc-saml-metadata-algsupport-v1.0-cs01.html). A peer that follows the profile signs with the first algorithm it supports, and may treat the list as required, so list only algorithms your verifier's allowlist accepts. A URI this library cannot verify is refused. Without them, no `md:Extensions` is written.
+
+```javascript
+const metadata = saml.createSPMetadataXML({
+  entityId,
+  publicKeyString,
+  acsUrl,
+  encryption: true,
+  signingMethods: [
+    'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256',
+    'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+  ],
+  digestMethods: ['http://www.w3.org/2001/04/xmlenc#sha256'],
+});
+```
+
 ## Upgrading: the signature algorithm follows the key
 
 This version requires Node.js 24.8 or later, for ML-DSA in `node:crypto`.

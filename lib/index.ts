@@ -101,7 +101,7 @@ export type {
   AssertedNameID,
   AssertionEncryption,
 } from './typings';
-export type { ParseMetadataOptions, ParsedMetadata, MetadataEndpoints } from './metadata';
+export type { ParseMetadataOptions, ParsedMetadata, MetadataEndpoints, AlgorithmSupport } from './metadata';
 export type { ParsedResponse };
 
 export type {
