@@ -12,7 +12,17 @@ import {
 } from './request';
 import type { DecodeBase64Options } from './request';
 import { stripCertHeaderAndFooter, certToPEM } from './cert';
-import { createSAMLResponse, validate, parseIssuer, parseResponse, WrapError } from './response';
+import {
+  createSAMLResponse,
+  validate,
+  parseIssuer,
+  parseResponse,
+  WrapError,
+  SAMLStatusError,
+  MAX_STATUS_CODES,
+  MAX_STATUS_CODE_LENGTH,
+  MAX_STATUS_MESSAGE_LENGTH,
+} from './response';
 import type { ParsedResponse } from './response';
 import { parseMetadata, createIdPMetadataXML, createSPMetadataXML } from './metadata';
 import { createPostForm } from './post';
@@ -51,6 +61,10 @@ export default {
   parseIssuer,
   parseResponse,
   WrapError,
+  SAMLStatusError,
+  MAX_STATUS_CODES,
+  MAX_STATUS_CODE_LENGTH,
+  MAX_STATUS_MESSAGE_LENGTH,
   containsDoctype,
   parseLogoutResponse,
   createLogoutRequest,
@@ -84,6 +98,10 @@ export {
   parseIssuer,
   parseResponse,
   WrapError,
+  SAMLStatusError,
+  MAX_STATUS_CODES,
+  MAX_STATUS_CODE_LENGTH,
+  MAX_STATUS_MESSAGE_LENGTH,
   containsDoctype,
   parseLogoutResponse,
   createLogoutRequest,
