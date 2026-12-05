@@ -7,6 +7,15 @@ import saml20 from '../../lib/saml20';
 import fs from 'fs';
 import { SignedXml } from 'xml-crypto';
 import {
+  FILTER2_NS,
+  HYBRID_FILTER_XPATH,
+  RootSignaturesFilter,
+  signHybridResponse,
+  verifyPostQuantumSignature,
+} from '../../lib/hybrid';
+import { registerAlgorithms, signingAlgorithmFor } from '../../lib/algorithms';
+import { PubKeyInfo } from '../../lib/cert';
+import {
   ACS,
   ASSERTION_NS,
   ASSERTION_XPATH,
@@ -951,5 +960,381 @@ describe('validate() error handling', function () {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+});
+
+describe('validate() with a hybrid post-quantum signature', function () {
+  const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+  const XMLDSIG = 'http://www.w3.org/2000/09/xmldsig#';
+  const ENVELOPED = 'http://www.w3.org/2000/09/xmldsig#enveloped-signature';
+  const EXC_C14N = 'http://www.w3.org/2001/10/xml-exc-c14n#';
+  const EXTENSIONS_XPATH = `/*/*[local-name(.)="Extensions" and namespace-uri(.)="${PROTOCOL_NS}"]`;
+  const mldsa65Cert = asset('mldsa65Cert.crt');
+  const issuer = `<saml:Issuer>${IDP}</saml:Issuer>`;
+  const withExtensions = (response: string) =>
+    response.replace(issuer, `${issuer}<samlp:Extensions></samlp:Extensions>`);
+
+  // Builds the post-quantum half the way signHybridResponse does, with one
+  // part of it changed, so each check of the verifier is reached with a
+  // signature that verifies.
+  type Variant = {
+    key?: string;
+    canonicalization?: string;
+    transforms?: string[];
+    xpath?: string;
+    filter?: string;
+    referenceXPath?: string;
+    extraReference?: boolean;
+    digestAlgorithm?: string;
+    prefixList?: string[];
+    transformChild?: number;
+    xpathChild?: boolean;
+    xpathNamespace?: string;
+    xpathTwice?: boolean;
+    extra?: 'Signature' | 'SignedInfo' | 'Reference' | 'CanonicalizationMethod';
+  };
+  const signPostQuantum = (xml: string, variant: Variant = {}) => {
+    const key = asset(variant.key ?? 'mldsa65Key.pem');
+    const { signatureAlgorithm, digestAlgorithm } = signingAlgorithmFor(key);
+    const sig = new SignedXml({
+      privateKey: key,
+      signatureAlgorithm,
+      canonicalizationAlgorithm: variant.canonicalization ?? EXC_C14N,
+      getKeyInfoContent: PubKeyInfo(mldsa65Cert),
+    });
+    registerAlgorithms(sig);
+    sig.CanonicalizationAlgorithms[FILTER2_NS] = RootSignaturesFilter;
+    const internals = sig as unknown as {
+      addAllReferences: (doc: Document, signature: Element, ...rest: unknown[]) => void;
+    };
+    const addAllReferences = internals.addAllReferences.bind(sig);
+    internals.addAllReferences = (doc, signature, ...rest) => {
+      addAllReferences(doc, signature, ...rest);
+      const transforms = Array.from(signature.getElementsByTagNameNS(XMLDSIG, 'Transform'));
+      for (const transform of transforms) {
+        if (transform.getAttribute('Algorithm') === FILTER2_NS) {
+          const xpath = doc.createElementNS(variant.xpathNamespace ?? FILTER2_NS, 'dsig-xpath:XPath');
+          xpath.setAttribute('Filter', variant.filter ?? 'subtract');
+          xpath.appendChild(doc.createTextNode(variant.xpath ?? HYBRID_FILTER_XPATH));
+          if (variant.xpathChild) {
+            xpath.appendChild(doc.createElementNS('urn:x', 'x:Extra'));
+          }
+          transform.appendChild(xpath);
+          if (variant.xpathTwice) {
+            transform.appendChild(xpath.cloneNode(true));
+          }
+        }
+      }
+      if (variant.extra) {
+        const [parent] =
+          variant.extra === 'Signature'
+            ? [signature]
+            : Array.from(signature.getElementsByTagNameNS(XMLDSIG, variant.extra));
+        parent.appendChild(doc.createElementNS('urn:x', 'x:Extra'));
+      }
+      if (variant.transformChild !== undefined) {
+        transforms[variant.transformChild].appendChild(doc.createElementNS('urn:x', 'x:Extra'));
+      }
+    };
+    sig.addReference({
+      xpath: variant.referenceXPath ?? '/*',
+      transforms: variant.transforms ?? [ENVELOPED, FILTER2_NS, EXC_C14N],
+      digestAlgorithm: variant.digestAlgorithm ?? digestAlgorithm,
+      inclusiveNamespacesPrefixList: variant.prefixList,
+    });
+    if (variant.extraReference) {
+      sig.addReference({ xpath: ASSERTION_PATH, transforms: [ENVELOPED, EXC_C14N], digestAlgorithm });
+    }
+    sig.computeSignature(xml, { location: { reference: EXTENSIONS_XPATH, action: 'append' } });
+    return sig.getSignedXml();
+  };
+  const ASSERTION_PATH = '/*/*[local-name(.)="Assertion"]';
+
+  // A hybrid Response, with `change` applied between the post-quantum and the
+  // classical signature, as a signer able to forge the classical one could.
+  const hybrid = (variant: Variant = {}, change = (xml: string) => xml) =>
+    signXml(
+      change(signPostQuantum(withExtensions(buildResponse(buildAssertion())), variant)),
+      RESPONSE_XPATH
+    );
+
+  const options = (postQuantum?: ValidateOptions['postQuantum']): ValidateOptions => ({
+    publicKey: testIdpCert,
+    audience: SP,
+    inResponseTo: REQUEST_ID,
+    recipient: ACS,
+    postQuantum,
+  });
+  const required = { publicKey: mldsa65Cert, required: true };
+
+  const rejects = async (xml: string, opts: ValidateOptions, inner: string | RegExp) => {
+    await assert.rejects(validate(xml, opts), (error: WrapError) => {
+      assert.strictEqual(error.message, 'Invalid post-quantum signature.');
+      if (typeof inner === 'string') {
+        assert.strictEqual(error.inner?.message, inner);
+      } else {
+        assert.match(error.inner?.message ?? '', inner);
+      }
+      return true;
+    });
+  };
+
+  it('accepts a Response from signHybridResponse when the post-quantum signature is required', async function () {
+    const signed = signHybridResponse(buildResponse(buildAssertion()), {
+      classical: { privateKey: testIdpKey, publicKey: testIdpCert },
+      postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: mldsa65Cert },
+    });
+    const profile = await validate(signed, options(required));
+    assert.strictEqual(profile.issuer, IDP);
+    assert.strictEqual(profile.nameId?.value, 'jo@example.com');
+  });
+
+  it('accepts the helper-built Response the same way', async function () {
+    assert.strictEqual((await validate(hybrid(), options(required))).issuer, IDP);
+  });
+
+  it('verifies only the classical signature when postQuantum is not set', async function () {
+    assert.strictEqual((await validate(hybrid({ key: 'mldsa44Key.pem' }), options())).issuer, IDP);
+  });
+
+  it('requires the post-quantum certificate when postQuantum is set', async function () {
+    await assert.rejects(validate(hybrid(), options({ publicKey: '' })), {
+      message: 'postQuantum.publicKey is required.',
+    });
+  });
+
+  it('accepts a Response without one unless it is required', async function () {
+    const classical = signXml(buildResponse(buildAssertion()), RESPONSE_XPATH);
+    const optional = { publicKey: mldsa65Cert };
+    assert.strictEqual((await validate(classical, options(optional))).issuer, IDP);
+    await rejects(classical, options(required), 'the post-quantum signature is missing');
+  });
+
+  it('rejects a Response whose post-quantum signature was removed and the classical one redone', async function () {
+    const stripped = hybrid({}, (xml) =>
+      xml.replace(/<Signature [\s\S]*<\/Signature>(?=<\/samlp:Extensions>)/, '')
+    );
+    assert(!stripped.includes('ml-dsa'));
+    await rejects(stripped, options(required), 'the post-quantum signature is missing');
+  });
+
+  it('rejects content changed after the post-quantum signature, even when it is not required', async function () {
+    const changed = hybrid({}, (xml) => xml.replace('jo@example.com', 'eve@example.com'));
+    assert(changed.includes('eve@example.com'));
+    await rejects(changed, options({ publicKey: mldsa65Cert }), 'the post-quantum signature does not verify');
+  });
+
+  it('rejects a post-quantum signature by another key, even when it is not required', async function () {
+    await rejects(
+      hybrid({ key: 'mldsa44Key.pem' }),
+      options({ publicKey: mldsa65Cert }),
+      'the post-quantum signature does not verify'
+    );
+  });
+
+  it('accepts one of several configured post-quantum certificates', async function () {
+    const publicKey = [asset('mldsa44Cert.crt'), mldsa65Cert].join(',');
+    assert.strictEqual((await validate(hybrid(), options({ publicKey, required: true }))).issuer, IDP);
+  });
+
+  it('refuses a post-quantum signature that is not ML-DSA', async function () {
+    await rejects(
+      hybrid({ key: 'testIdpKey.pem' }),
+      options(required),
+      "signature algorithm 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256' is not allowed"
+    );
+  });
+
+  it('applies the post-quantum algorithm allowlists', async function () {
+    const ML_DSA_65 = 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65';
+    const SHA512 = 'http://www.w3.org/2001/04/xmlenc#sha512';
+    await rejects(
+      hybrid(),
+      options({
+        ...required,
+        allowedSignatureAlgorithms: ['http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87'],
+      }),
+      `signature algorithm '${ML_DSA_65}' is not allowed`
+    );
+    const sha512 = hybrid({ digestAlgorithm: SHA512 });
+    assert.strictEqual((await validate(sha512, options(required))).issuer, IDP);
+    await rejects(
+      sha512,
+      options({ ...required, allowedHashAlgorithms: ['http://www.w3.org/2001/04/xmlenc#sha256'] }),
+      `digest algorithm '${SHA512}' is not allowed`
+    );
+    await rejects(
+      hybrid({ digestAlgorithm: 'http://www.w3.org/2000/09/xmldsig#sha1' }),
+      options(required),
+      "digest algorithm 'http://www.w3.org/2000/09/xmldsig#sha1' is not allowed"
+    );
+  });
+
+  it('checks the SignatureContext', async function () {
+    const signed = signHybridResponse(buildResponse(buildAssertion()), {
+      classical: { privateKey: testIdpKey, publicKey: testIdpCert },
+      postQuantum: {
+        privateKey: asset('mldsa65Key.pem'),
+        publicKey: mldsa65Cert,
+        signatureContext: 'saml-hybrid',
+      },
+    });
+    assert.strictEqual(
+      (await validate(signed, options({ ...required, signatureContext: 'saml-hybrid' }))).issuer,
+      IDP
+    );
+    await rejects(
+      signed,
+      options({ ...required, signatureContext: 'other' }),
+      'invalid signature: SignatureContext does not match the expected context'
+    );
+  });
+
+  for (const [label, variant, inner] of [
+    [
+      'content in CanonicalizationMethod',
+      { extra: 'CanonicalizationMethod' },
+      'CanonicalizationMethod must be exclusive C14N',
+    ],
+    [
+      'another canonicalization',
+      { canonicalization: 'http://www.w3.org/2001/10/xml-exc-c14n#WithComments' },
+      'CanonicalizationMethod must be exclusive C14N',
+    ],
+    ['more content in Signature', { extra: 'Signature' }, 'unexpected Signature content'],
+    ['more content in SignedInfo', { extra: 'SignedInfo' }, 'unexpected SignedInfo content'],
+    ['more content in Reference', { extra: 'Reference' }, 'unexpected Reference content'],
+    ['a second Reference', { extraReference: true }, 'SignedInfo must hold exactly one Reference'],
+    [
+      'a Reference to the Assertion',
+      { referenceXPath: ASSERTION_PATH },
+      'the Reference must point to the Response',
+    ],
+    ['no XPath filter', { transforms: [ENVELOPED, EXC_C14N] }, 'unexpected Transforms'],
+    ['no C14N transform', { transforms: [ENVELOPED, FILTER2_NS] }, 'unexpected Transforms'],
+    [
+      'C14N with comments',
+      { transforms: [ENVELOPED, FILTER2_NS, 'http://www.w3.org/2001/10/xml-exc-c14n#WithComments'] },
+      'unexpected Transforms',
+    ],
+    [
+      'an extra transform',
+      { transforms: [ENVELOPED, FILTER2_NS, EXC_C14N, EXC_C14N] },
+      'unexpected Transforms',
+    ],
+    ['reordered transforms', { transforms: [FILTER2_NS, ENVELOPED, EXC_C14N] }, 'unexpected Transforms'],
+    ['another XPath expression', { xpath: "/*/*[local-name()='Signature']" }, 'unexpected XPath filter'],
+    ['another filter type', { filter: 'intersect' }, 'unexpected XPath filter'],
+    ['an XPath element in another namespace', { xpathNamespace: 'urn:x' }, 'unexpected XPath filter'],
+    ['an XPath element with a child', { xpathChild: true }, 'unexpected XPath filter'],
+    ['two XPath elements', { xpathTwice: true }, 'unexpected XPath filter'],
+    ['content in the enveloped-signature Transform', { transformChild: 0 }, 'unexpected Transforms'],
+    ['content in the C14N Transform', { transformChild: 2 }, 'unexpected Transforms'],
+    ['an InclusiveNamespaces PrefixList', { prefixList: ['saml'] }, 'unexpected Transforms'],
+  ] as [string, Variant, string][]) {
+    it(`refuses a post-quantum signature with ${label}`, async function () {
+      await rejects(hybrid(variant), options(required), inner);
+    });
+  }
+
+  it('refuses a second samlp:Extensions', async function () {
+    const twice = hybrid({}, (xml) => xml.replace('<samlp:Status>', '<samlp:Extensions/><samlp:Status>'));
+    await rejects(twice, options(required), 'the Response has more than one samlp:Extensions');
+  });
+
+  it('refuses a samlp:Extensions with a second or a nested Signature', async function () {
+    const pq = (xml: string) => xml.match(/<Signature [\s\S]*<\/Signature>(?=<\/samlp:Extensions>)/)![0];
+    const second = hybrid({}, (xml) => xml.replace('</samlp:Extensions>', `${pq(xml)}</samlp:Extensions>`));
+    await rejects(second, options(required), 'samlp:Extensions must hold exactly one Signature, as a child');
+    const nested = hybrid({}, (xml) => xml.replace(pq(xml), `<x:Wrap xmlns:x="urn:x">${pq(xml)}</x:Wrap>`));
+    await rejects(nested, options(required), 'samlp:Extensions must hold exactly one Signature, as a child');
+  });
+
+  it('refuses an element with an ID that the post-quantum digest leaves out', async function () {
+    const hidden = '<Object><x:Hidden xmlns:x="urn:x" ID="_hidden"/></Object>';
+    const inPostQuantum = hybrid({}, (xml) =>
+      xml.replace(
+        /<\/KeyInfo><\/Signature>(?=<\/samlp:Extensions>)/,
+        '<x:Hidden xmlns:x="urn:x" ID="_hidden"/>$&'
+      )
+    );
+    assert(inPostQuantum.includes('_hidden'));
+    await rejects(
+      inPostQuantum,
+      options(required),
+      'an element the post-quantum signature does not cover has an ID'
+    );
+    const inClassical = hybrid().replace(/<\/Signature>(?=<samlp:Extensions>)/, `${hidden}</Signature>`);
+    assert.notStrictEqual(inClassical, hybrid());
+    await rejects(
+      inClassical,
+      options(required),
+      'an element the post-quantum signature does not cover has an ID'
+    );
+  });
+
+  it('rejects the Assertion moved into samlp:Extensions', async function () {
+    const moved = hybrid({}, (xml) => {
+      const [assertion] = xml.match(/<saml:Assertion [\s\S]*<\/saml:Assertion>/)!;
+      return xml.replace(assertion, '').replace('<samlp:Extensions>', `<samlp:Extensions>${assertion}`);
+    });
+    await rejects(moved, options(required), 'the post-quantum signature does not verify');
+  });
+
+  it('rejects a signed hybrid Response wrapped in another Response', async function () {
+    const genuine = hybrid();
+    const outer = (inExtensions: string, elsewhere = '') =>
+      signXml(
+        buildResponse(buildAssertion({ id: '_forged' }) + elsewhere)
+          .replace('ID="_response-1"', 'ID="_outer"')
+          .replace(issuer, `${issuer}<samlp:Extensions>${inExtensions}</samlp:Extensions>`),
+        RESPONSE_XPATH
+      );
+    await rejects(
+      outer(genuine),
+      options(required),
+      'samlp:Extensions must hold exactly one Signature, as a child'
+    );
+    await rejects(
+      outer('', `<x:Wrap xmlns:x="urn:x">${genuine}</x:Wrap>`),
+      options(required),
+      'the post-quantum signature is missing'
+    );
+  });
+
+  it('verifies an ML-DSA signature made by another implementation', function () {
+    // Signed with Python lxml and cryptography, with the SignatureContext
+    // "saml-hybrid" and a ds: prefix.
+    const foreign = fs.readFileSync('./test/assets/mldsa65-hybrid-signed-by-cryptography.xml').toString();
+    const postQuantum = { ...required, signatureContext: 'saml-hybrid' };
+    verifyPostQuantumSignature(signXml(foreign, RESPONSE_XPATH), postQuantum);
+    assert.throws(
+      () => verifyPostQuantumSignature(foreign.replace('jo@example.com', 'eve@example.com'), postQuantum),
+      { message: 'the post-quantum signature does not verify' }
+    );
+  });
+
+  it('covers an encrypted assertion through the Response signature', async function () {
+    const signed = signHybridResponse(buildResponse(await encryptAssertion(buildAssertion())), {
+      classical: { privateKey: testIdpKey, publicKey: testIdpCert },
+      postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: mldsa65Cert },
+    });
+    const profile = await validate(signed, { ...options(required), privateKey: testIdpKey });
+    assert.strictEqual(profile.nameId?.value, 'jo@example.com');
+  });
+
+  it('is what createSAMLResponse emits with postQuantum keys', async function () {
+    const response = await createSAMLResponse({
+      audience: SP,
+      issuer: IDP,
+      acsUrl: ACS,
+      claims: { email: 'jo@example.com', raw: {} },
+      requestId: REQUEST_ID,
+      privateKey: testIdpKey,
+      publicKey: testIdpCert,
+      postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: mldsa65Cert },
+    });
+    assert(response.includes('ml-dsa-65'));
+    assert.strictEqual((await validate(response, options(required))).issuer, IDP);
   });
 });

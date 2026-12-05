@@ -33,6 +33,7 @@ Verifies a SAML Response (or a lone Assertion) and resolves with the user's prof
 - `allowedSignatureAlgorithms` / `allowedHashAlgorithms` (optional). Algorithm allowlists forwarded to `validateSignature`, see below.
 - `maxSignatureReferences` (optional). Ceiling on `SignedInfo/Reference` elements, forwarded to `validateSignature`, see below.
 - `signatureContext` (optional). The ML-DSA context, forwarded to `validateSignature`, see below.
+- `postQuantum` (optional). Verify the ML-DSA half of a hybrid-signed Response, see [Hybrid post-quantum signatures](#hybrid-post-quantum-signatures).
 - `reportEncryption` (optional). When the assertion was encrypted, return how in `profile.encryption`: `dataAlgorithm` and `keyTransportAlgorithm`, the `EncryptionMethod` algorithm URIs of the `EncryptedData` and the `EncryptedKey`, and `signaturePlacement`, which is `response` when the signature verifies over the response as received, encrypted assertion included, and `assertion_only` when it verifies only once the assertion is decrypted. It describes the assertion that validated, and is left out when that assertion was not encrypted or another assertion in the response makes it uncertain which one was decrypted. It does not change which responses validate. A response with both its assertion and the `Response` signed costs one more signature verification.
 
 ```javascript
@@ -172,6 +173,35 @@ const valid = saml.verifyDetached(
   decodeURIComponent(raw.get('SigAlg')),
   certificate
 );
+```
+
+### Hybrid post-quantum signatures
+
+A hybrid Response carries two signatures, so that forging it needs both a classical and an ML-DSA key. It follows the "separate hybrid" construction of Müller and Oupický, [Post-quantum XML and SAML Single Sign-On](https://petsymposium.org/popets/2024/popets-2024-0128.pdf) (PoPETs 2024), sections 5.2.2 and 7.2.2:
+
+- The ML-DSA signature is in the Response's `samlp:Extensions`. Its one Reference points to the Response and has three transforms: enveloped-signature, an [XPath Filter 2.0](https://www.w3.org/TR/xmldsig-filter2/) `subtract` of `/*/*[local-name()='Signature' and namespace-uri()='http://www.w3.org/2000/09/xmldsig#']`, and exclusive C14N. It covers the Response except the signatures that are children of the root.
+- The classical signature is the usual child of the Response, made last, so it also covers the ML-DSA signature.
+
+A verifier that knows only the classical signature verifies it and ignores `samlp:Extensions`. saml20 releases before the one that added hybrid signatures cannot: they may select the signature in `samlp:Extensions` and reject the Response. Check that an SP selects the root signature before sending it hybrid Responses.
+
+`saml.signHybridResponse(xml, { classical: { privateKey, publicKey }, postQuantum: { privateKey, publicKey, signatureContext? } })` signs a `samlp:Response` that has an ID and an Issuer and is not signed yet, creating `samlp:Extensions` after the Issuer when there is none. Sign the Assertion first if it is to be signed. `postQuantum.privateKey` must be an ML-DSA key. `createSAMLResponse()` takes the same `postQuantum` keys.
+
+`validate()` checks the ML-DSA signature when `postQuantum` is set:
+
+- `publicKey`: the trusted ML-DSA certificate(s), comma-separated. The certificate in `KeyInfo` is never used.
+- `required` (optional): reject a Response without an ML-DSA signature. Without it, such a Response validates on its classical signature, and the hybrid signature adds no protection: an attacker who can forge the classical signature removes the ML-DSA one.
+- `allowedSignatureAlgorithms` (optional): defaults to ML-DSA-44, ML-DSA-65 and ML-DSA-87.
+- `allowedHashAlgorithms` (optional): defaults to SHA-256, SHA-384 and SHA-512.
+- `signatureContext` (optional): as for `validateSignature`.
+
+An ML-DSA signature that is present must verify, whether or not it is required. It must have exactly the shape above: one `samlp:Extensions` holding one `ds:Signature` as a child, with exactly the elements, transforms and filter expression `signHybridResponse` writes. No element inside a root signature or the ML-DSA signature may carry an ID attribute, since the ML-DSA signature does not cover them. Any failure rejects with `Invalid post-quantum signature.` and the reason in `error.inner`.
+
+```javascript
+const profile = await saml.validate(rawResponse, {
+  publicKey: idpCertificate,
+  audience: 'https://sp.example.com',
+  postQuantum: { publicKey: idpMlDsaCertificate, required: true },
+});
 ```
 
 ### Algorithms in generated metadata
