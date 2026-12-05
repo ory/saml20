@@ -1,6 +1,8 @@
 import type { AssertionEncryption, SAMLProfile, ValidateOptions } from './typings';
 import { getVersion } from './getVersion';
 import { verifySignature, verifyRootSignature, sanitizeXML } from './validateSignature';
+import { signHybridResponse, verifyPostQuantumSignature } from './hybrid';
+import type { HybridSigningKeys } from './hybrid';
 import type { ValidateSignatureOptions } from './validateSignature';
 import { decryptXml } from './decrypt';
 import type { EncryptedResponse } from './decrypt';
@@ -78,6 +80,10 @@ const validate = async (
     throw new Error('You should provide either cert or certThumbprint, not both');
   }
 
+  if (options.postQuantum && !options.postQuantum.publicKey) {
+    throw new Error('postQuantum.publicKey is required.');
+  }
+
   const audiences: unknown[] = Array.isArray(options.audience) ? options.audience : [options.audience];
   if (
     audiences.length === 0 ||
@@ -143,6 +149,16 @@ const validate = async (
 
   if (!signedXml) {
     throw new Error('Invalid assertion signature.');
+  }
+
+  if (options.postQuantum) {
+    try {
+      verifyPostQuantumSignature(originalAssertion, options.postQuantum);
+    } catch (e) {
+      const error = new WrapError('Invalid post-quantum signature.');
+      error.inner = e as Error;
+      throw error;
+    }
   }
 
   // signedXml is either: Assertion or Response XML
@@ -494,6 +510,7 @@ const createSAMLResponse = async ({
   flattenArray = false,
   ttlInMinutes,
   sessionIndex,
+  postQuantum,
 }: {
   audience: string;
   issuer: string;
@@ -508,6 +525,8 @@ const createSAMLResponse = async ({
   // The AuthnStatement SessionIndex, which an SP sends back in its LogoutRequest
   // to name the session to end. Defaults to requestId.
   sessionIndex?: string;
+  // An ML-DSA key and certificate to add a hybrid signature to the Response.
+  postQuantum?: HybridSigningKeys['postQuantum'];
 }): Promise<string> => {
   const clockSkewToleranceMinutes = 5;
   const authDate = new Date();
@@ -616,14 +635,16 @@ const createSAMLResponse = async ({
 
   const signedAssertionXml = sign(xml, privateKey, publicKey, '//*[local-name(.)="Assertion"]');
 
-  const signedXml = sign(
+  if (postQuantum) {
+    return signHybridResponse(signedAssertionXml, { classical: { privateKey, publicKey }, postQuantum });
+  }
+
+  return sign(
     signedAssertionXml,
     privateKey,
     publicKey,
     `/*[local-name(.)="Response" and namespace-uri(.)="${PROTOCOL_NS}"]`
   );
-
-  return signedXml;
 };
 
 export { createSAMLResponse, validate, parseIssuer, parseResponse, WrapError };
