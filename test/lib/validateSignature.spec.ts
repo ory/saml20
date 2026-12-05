@@ -1,5 +1,9 @@
 import { describe, it } from 'node:test';
-import { validateSignature, DEFAULT_MAX_SIGNATURE_REFERENCES } from '../../lib/validateSignature';
+import {
+  validateSignature,
+  verifyRootSignature,
+  DEFAULT_MAX_SIGNATURE_REFERENCES,
+} from '../../lib/validateSignature';
 
 import crypto from 'crypto';
 import fs from 'fs';
@@ -13,6 +17,7 @@ import {
   ASSERTION_NS,
   ASSERTION_XPATH,
   IDP,
+  RESPONSE_XPATH,
   buildAssertion,
   buildResponse,
   signXml,
@@ -730,6 +735,56 @@ describe('validateSignature.ts - unusual documents', function () {
     const noReference = signed.replace(/<Reference .*?<\/Reference>/s, '');
     assert.notStrictEqual(noReference, signed);
     assert.throws(() => validateSignature(noReference, testIdpCert, null), /Reference/);
+  });
+
+  describe('a Signature inside samlp:Extensions', function () {
+    const issuer = `<saml:Issuer>${IDP}</saml:Issuer>`;
+    const marker = '<x:Marker xmlns:x="urn:x"/>';
+    const withExtensions = (response: string, content = marker) =>
+      response.replace(issuer, `${issuer}<samlp:Extensions>${content}</samlp:Extensions>`);
+    // Signs the Response with the trusted key and moves that Signature into
+    // Extensions, where the enveloped-signature transform still removes it.
+    const signInExtensions = (response: string, wrap = (signature: string) => signature) => {
+      const signed = signXml(response, RESPONSE_XPATH);
+      const [, signature] = signed.match(
+        /<saml:Issuer>[^<]*<\/saml:Issuer>(<Signature [\s\S]*?<\/Signature>)/
+      )!;
+      assert(verifyRootSignature(signed, testIdpCert, null)?.startsWith('<samlp:Response'));
+      return signed.replace(signature, '').replace(marker, wrap(signature) + marker);
+    };
+
+    it('is never the signature that verifies', function () {
+      const noSignature = { message: 'invalid signature: no Signature element found' };
+      const direct = signInExtensions(withExtensions(buildResponse(buildAssertion())));
+      assert.throws(() => validateSignature(direct, testIdpCert, null), noSignature);
+      const nested = signInExtensions(
+        withExtensions(buildResponse(buildAssertion())),
+        (signature) => `<x:Wrap xmlns:x="urn:x"><x:Deeper>${signature}</x:Deeper></x:Wrap>`
+      );
+      assert.throws(() => validateSignature(nested, testIdpCert, null), noSignature);
+    });
+
+    it('leaves the Assertion signature to verify', function () {
+      const signedAssertion = signXml(buildAssertion(), ASSERTION_XPATH);
+      const response = signInExtensions(withExtensions(buildResponse(signedAssertion)));
+      const signedReference = validateSignature(response, testIdpCert, null);
+      assert(signedReference.startsWith('<saml:Assertion'));
+    });
+
+    it('does not apply to an Extensions element in another namespace', function () {
+      const xml =
+        '<Root><x:Extensions xmlns:x="urn:x"><x:Holder>' +
+        `<saml:Assertion xmlns:saml="${ASSERTION_NS}" ID="_other" Version="2.0">${issuer}</saml:Assertion>` +
+        '</x:Holder></x:Extensions></Root>';
+      const signed = signXml(xml, '//*[local-name(.)="Assertion"]');
+      assert(validateSignature(signed, testIdpCert, null).includes('ID="_other"'));
+    });
+
+    it('leaves the Response signature to verify when Extensions was signed first', function () {
+      const response = signInExtensions(withExtensions(buildResponse(buildAssertion())));
+      const signed = signXml(response, RESPONSE_XPATH);
+      assert(validateSignature(signed, testIdpCert, null).startsWith('<samlp:Response'));
+    });
   });
 
   describe('a Signature nested deeper than the usual positions', function () {

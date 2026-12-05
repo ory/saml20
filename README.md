@@ -75,6 +75,8 @@ const profile = await saml.validate(parsed, {
 
 Verifies the XML signature on `xml` and returns the signed XML. Read the document from that return value, not from `xml`: only the signed content is covered. It throws when the signature is invalid or cannot be checked; a signature that does not verify fails with `invalid signature: the signature does not verify`. Pass either `publicKey` (one certificate, or several separated by commas for key rotation) or `thumbprint`, not both.
 
+The signature verified is the message's own: a `ds:Signature` inside `samlp:Extensions`, where a hybrid signer puts its post-quantum signature, is never selected. A message signed only inside `samlp:Extensions` is rejected with `invalid signature: no Signature element found`.
+
 `options` (optional) restricts which algorithms are accepted:
 
 - `allowedSignatureAlgorithms` — accepted `SignatureMethod` URIs.

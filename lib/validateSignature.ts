@@ -2,7 +2,7 @@ import { SignedXml } from 'xml-crypto';
 import { select } from 'xpath';
 import { parseFromString, thumbprint } from './utils';
 import { certToPEM } from './cert';
-import { XMLDSIG_NS } from './constants';
+import { PROTOCOL_NS, XMLDSIG_NS } from './constants';
 import {
   MAX_SIGNATURE_CONTEXT_OCTETS,
   registerAlgorithms,
@@ -219,6 +219,22 @@ const assertBoundedReferences = (signature: Node, options?: ValidateSignatureOpt
   }
 };
 
+// A Signature inside samlp:Extensions, such as the post-quantum half of a
+// hybrid signature, is not the message's own and is never selected.
+const insideExtensions = (node: Node): boolean => {
+  for (let ancestor = node.parentNode; ancestor; ancestor = ancestor.parentNode) {
+    const element = ancestor as Element;
+    if (
+      ancestor.nodeType === ELEMENT_NODE &&
+      element.localName === 'Extensions' &&
+      element.namespaceURI === PROTOCOL_NS
+    ) {
+      return true;
+    }
+  }
+  return false;
+};
+
 const ROOT_SIGNATURE = `/*/*[local-name(.)='Signature' and namespace-uri(.)='${XMLDSIG_NS}']`;
 
 const hasValidSignature = (
@@ -230,16 +246,17 @@ const hasValidSignature = (
   parsed?: Document
 ): string | null => {
   const doc = parsed ?? parseFromString(xml);
-  // @ts-expect-error missing Node properties are not needed
-  const selectNodes = (expression: string) => select(expression, doc!) as Node[];
+  const selectSignature = (expression: string) =>
+    // @ts-expect-error missing Node properties are not needed
+    (select(expression, doc!) as Node[]).find((node) => !insideExtensions(node));
   let signature = rootSignatureOnly
-    ? selectNodes(ROOT_SIGNATURE)?.[0]
-    : selectNodes(`/*/*/*[local-name(.)='Signature' and namespace-uri(.)='${XMLDSIG_NS}']`)?.[0] ||
-      selectNodes(ROOT_SIGNATURE)?.[0] ||
-      selectNodes(`/*/*/*/*[local-name(.)='Signature' and namespace-uri(.)='${XMLDSIG_NS}']`)?.[0];
+    ? selectSignature(ROOT_SIGNATURE)
+    : selectSignature(`/*/*/*[local-name(.)='Signature' and namespace-uri(.)='${XMLDSIG_NS}']`) ||
+      selectSignature(ROOT_SIGNATURE) ||
+      selectSignature(`/*/*/*/*[local-name(.)='Signature' and namespace-uri(.)='${XMLDSIG_NS}']`);
 
   if (!signature && !rootSignatureOnly) {
-    signature = selectNodes("//*[local-name(.)='Signature']")?.[0];
+    signature = selectSignature("//*[local-name(.)='Signature']");
   }
 
   if (!signature) {
