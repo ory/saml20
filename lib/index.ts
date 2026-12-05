@@ -17,6 +17,7 @@ import type { ParsedResponse } from './response';
 import { parseMetadata, createIdPMetadataXML, createSPMetadataXML } from './metadata';
 import { createPostForm } from './post';
 import { sign } from './sign';
+import { signHybridResponse } from './hybrid';
 import { signDetached, signingAlgorithmFor, verifyDetached } from './algorithms';
 import { containsDoctype } from './utils';
 import { parseLogoutResponse, createLogoutRequest, parseLogoutRequest, createLogoutResponse } from './logout';
@@ -44,6 +45,7 @@ export default {
   stripCertHeaderAndFooter,
   createPostForm,
   sign,
+  signHybridResponse,
   signingAlgorithmFor,
   signDetached,
   verifyDetached,
@@ -78,6 +80,7 @@ export {
   stripCertHeaderAndFooter,
   createPostForm,
   sign,
+  signHybridResponse,
   signingAlgorithmFor,
   signDetached,
   verifyDetached,
@@ -115,3 +118,4 @@ export type {
 
 export type { SigningAlgorithm, VerifyDetachedOptions } from './algorithms';
 export type { SignOptions } from './sign';
+export type { HybridSigningKeys, PostQuantumOptions } from './hybrid';

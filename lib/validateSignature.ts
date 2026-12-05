@@ -391,4 +391,11 @@ const sanitizeXML = (xml: string) => {
   return xml.replace(/&#x(d|D);/gi, '');
 };
 
-export { validateSignature, verifySignature, verifyRootSignature, sanitizeXML };
+export {
+  validateSignature,
+  verifySignature,
+  verifyRootSignature,
+  sanitizeXML,
+  childElements,
+  signatureContextFor,
+};

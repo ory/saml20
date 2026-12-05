@@ -466,6 +466,7 @@ const verifyDetached = (
 };
 
 export {
+  DIGEST_URIS,
   signingAlgorithmFor,
   signDetached,
   verifyDetached,

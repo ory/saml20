@@ -78,4 +78,4 @@ const sign = (
   return sig.getSignedXml();
 };
 
-export { sign };
+export { sign, writeSignatureContext };
