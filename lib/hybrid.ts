@@ -136,6 +136,11 @@ const signHybridResponse = (xml: string, keys: HybridSigningKeys): string => {
   if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(signatureAlgorithm)) {
     throw new Error('postQuantum.privateKey must be an ML-DSA key');
   }
+  if (
+    SIGNATURE_CONTEXT_ALGORITHMS.includes(signingAlgorithmFor(keys.classical.privateKey).signatureAlgorithm)
+  ) {
+    throw new Error('classical.privateKey must not be an ML-DSA key');
+  }
   const context = signingContext(signatureAlgorithm, signatureContext);
 
   if (extensions.length === 0) {
@@ -146,6 +151,7 @@ const signHybridResponse = (xml: string, keys: HybridSigningKeys): string => {
   const sig = new SignedXml({
     privateKey,
     signatureAlgorithm,
+    idAttribute: 'ID',
     getKeyInfoContent: PubKeyInfo(publicKey),
     canonicalizationAlgorithm: EXC_C14N,
   });
@@ -156,9 +162,11 @@ const signHybridResponse = (xml: string, keys: HybridSigningKeys): string => {
   sig.CanonicalizationAlgorithms[FILTER2_NS] = RootSignaturesFilter;
   writeXPathFilter(sig);
   sig.addReference({ xpath: '/*', transforms: TRANSFORMS, digestAlgorithm });
-  const unsigned = new XMLSerializer().serializeToString(
-    doc as unknown as Parameters<XMLSerializer['serializeToString']>[0]
-  );
+  // xmldom writes a carriage return in text as is, and reparsing would turn it
+  // into a line feed, breaking a signature over that text.
+  const unsigned = new XMLSerializer()
+    .serializeToString(doc as unknown as Parameters<XMLSerializer['serializeToString']>[0])
+    .replace(/\r/g, '&#xD;');
   sig.computeSignature(unsigned, {
     location: { reference: EXTENSIONS_XPATH, action: 'append' },
   });
@@ -229,7 +237,10 @@ const assertHybridShape = (
     throw new Error('CanonicalizationMethod must be exclusive C14N');
   }
   const signatureAlgorithm = signatureMethod.getAttribute('Algorithm') ?? '';
-  if (!allowedSignatureAlgorithms.includes(signatureAlgorithm)) {
+  if (
+    !SIGNATURE_CONTEXT_ALGORITHMS.includes(signatureAlgorithm) ||
+    !allowedSignatureAlgorithms.includes(signatureAlgorithm)
+  ) {
     throw new Error(`signature algorithm '${signatureAlgorithm}' is not allowed`);
   }
   const id = root.getAttribute('ID');
@@ -274,7 +285,7 @@ const assertHybridShape = (
 // classical signature covers, so none of them may hold an element with an ID.
 const assertNoIdsOutsideDigest = (excluded: Element[]) => {
   for (const signature of excluded) {
-    for (const element of Array.from(signature.getElementsByTagName('*'))) {
+    for (const element of [signature, ...Array.from(signature.getElementsByTagName('*'))]) {
       if (Array.from(element.attributes).some((attribute) => ID_ATTRIBUTES.includes(attribute.localName))) {
         throw new Error('an element the post-quantum signature does not cover has an ID');
       }
@@ -283,10 +294,10 @@ const assertNoIdsOutsideDigest = (excluded: Element[]) => {
 };
 
 /**
- * Verify the ML-DSA signature of a hybrid Response. Returns when it verifies,
- * or when there is none and none is required; throws otherwise.
+ * Verify the ML-DSA signature of a hybrid Response. Returns true when it
+ * verifies and false when there is none and none is required; throws otherwise.
  */
-const verifyPostQuantumSignature = (xml: string, options: PostQuantumOptions): void => {
+const verifyPostQuantumSignature = (xml: string, options: PostQuantumOptions): boolean => {
   const sanitized = sanitizeXML(xml);
   const doc = parseFromString(sanitized) as unknown as Document;
   const root = doc.documentElement;
@@ -301,7 +312,7 @@ const verifyPostQuantumSignature = (xml: string, options: PostQuantumOptions): v
     if (options.required) {
       throw new Error('the post-quantum signature is missing');
     }
-    return;
+    return false;
   }
   if (signatures.length > 1 || signatures[0].parentNode !== extensions[0]) {
     throw new Error('samlp:Extensions must hold exactly one Signature, as a child');
@@ -327,7 +338,7 @@ const verifyPostQuantumSignature = (xml: string, options: PostQuantumOptions): v
     signed.getCertFromKeyInfo = () => certToPEM(cert.trim());
     try {
       if (signed.checkSignature(sanitized)) {
-        return;
+        return true;
       }
     } catch (error) {
       failure = error;

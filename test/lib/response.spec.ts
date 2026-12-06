@@ -6,6 +6,7 @@ import { doctypeNotAllowedError } from '../../lib/utils';
 import saml20 from '../../lib/saml20';
 import fs from 'fs';
 import { SignedXml } from 'xml-crypto';
+import { sign } from '../../lib/sign';
 import {
   FILTER2_NS,
   HYBRID_FILTER_XPATH,
@@ -992,6 +993,7 @@ describe('validate() with a hybrid post-quantum signature', function () {
     xpathNamespace?: string;
     xpathTwice?: boolean;
     extra?: 'Signature' | 'SignedInfo' | 'Reference' | 'CanonicalizationMethod';
+    keyInfo?: string;
   };
   const signPostQuantum = (xml: string, variant: Variant = {}) => {
     const key = asset(variant.key ?? 'mldsa65Key.pem');
@@ -1000,7 +1002,7 @@ describe('validate() with a hybrid post-quantum signature', function () {
       privateKey: key,
       signatureAlgorithm,
       canonicalizationAlgorithm: variant.canonicalization ?? EXC_C14N,
-      getKeyInfoContent: PubKeyInfo(mldsa65Cert),
+      getKeyInfoContent: PubKeyInfo(variant.keyInfo ? asset(variant.keyInfo) : mldsa65Cert),
     });
     registerAlgorithms(sig);
     sig.CanonicalizationAlgorithms[FILTER2_NS] = RootSignaturesFilter;
@@ -1126,7 +1128,7 @@ describe('validate() with a hybrid post-quantum signature', function () {
 
   it('rejects a post-quantum signature by another key, even when it is not required', async function () {
     await rejects(
-      hybrid({ key: 'mldsa44Key.pem' }),
+      hybrid({ key: 'mldsa44Key.pem', keyInfo: 'mldsa44Cert.crt' }),
       options({ publicKey: mldsa65Cert }),
       'the post-quantum signature does not verify'
     );
@@ -1143,6 +1145,71 @@ describe('validate() with a hybrid post-quantum signature', function () {
       options(required),
       "signature algorithm 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256' is not allowed"
     );
+  });
+
+  it('refuses a classical post-quantum signature even when the allowlist and certificates name it', async function () {
+    const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+    await rejects(
+      hybrid({ key: 'testIdpKey.pem', keyInfo: 'testIdpCert.crt' }),
+      options({ publicKey: testIdpCert, required: true, allowedSignatureAlgorithms: [RSA_SHA256] }),
+      `signature algorithm '${RSA_SHA256}' is not allowed`
+    );
+  });
+
+  it('requires the classical signature on the Response when there is a post-quantum one', async function () {
+    const assertionOnly = signPostQuantum(
+      withExtensions(buildResponse(signXml(buildAssertion(), ASSERTION_XPATH)))
+    );
+    assert.strictEqual((await validate(assertionOnly, options())).issuer, IDP);
+    await rejects(
+      assertionOnly,
+      options({ publicKey: mldsa65Cert }),
+      'the Response signature does not verify'
+    );
+    const untrustedRoot = sign(
+      signPostQuantum(withExtensions(buildResponse(signXml(buildAssertion(), ASSERTION_XPATH)))),
+      asset('ecdsaP256Key.pem'),
+      asset('ecdsaP256Cert.crt'),
+      RESPONSE_XPATH
+    );
+    assert.strictEqual((await validate(untrustedRoot, options())).issuer, IDP);
+    await rejects(
+      untrustedRoot,
+      options({ publicKey: mldsa65Cert }),
+      'the Response signature does not verify'
+    );
+
+    const rootSignsAssertion = new SignedXml({
+      privateKey: testIdpKey,
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+      canonicalizationAlgorithm: EXC_C14N,
+    });
+    rootSignsAssertion.addReference({
+      xpath: ASSERTION_PATH,
+      transforms: [ENVELOPED, EXC_C14N],
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+    });
+    rootSignsAssertion.computeSignature(signPostQuantum(withExtensions(buildResponse(buildAssertion()))), {
+      location: { reference: '/*/*[local-name(.)="Issuer"]', action: 'after' },
+    });
+    const assertionByRoot = rootSignsAssertion.getSignedXml();
+    assert.strictEqual((await validate(assertionByRoot, options())).issuer, IDP);
+    await rejects(
+      assertionByRoot,
+      options({ publicKey: mldsa65Cert }),
+      'the Response signature does not verify'
+    );
+  });
+
+  it('signs the Response by its ID when it also has an Id attribute', async function () {
+    const signed = signHybridResponse(
+      buildResponse(buildAssertion()).replace('ID="_response-1"', 'ID="_response-1" Id="_other"'),
+      {
+        classical: { privateKey: testIdpKey, publicKey: testIdpCert },
+        postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: mldsa65Cert },
+      }
+    );
+    assert.strictEqual((await validate(signed, options(required))).issuer, IDP);
   });
 
   it('applies the post-quantum algorithm allowlists', async function () {
@@ -1268,6 +1335,14 @@ describe('validate() with a hybrid post-quantum signature', function () {
     assert.notStrictEqual(inClassical, hybrid());
     await rejects(
       inClassical,
+      options(required),
+      'an element the post-quantum signature does not cover has an ID'
+    );
+    const onClassical = hybrid().replace(/<Signature (?=xmlns)/, '<Signature Id="_signature" ');
+    assert(onClassical.includes('Id="_signature"'));
+    assert.strictEqual((await validate(onClassical, options())).issuer, IDP);
+    await rejects(
+      onClassical,
       options(required),
       'an element the post-quantum signature does not cover has an ID'
     );

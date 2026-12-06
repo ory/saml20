@@ -11,7 +11,13 @@ import fs from 'fs';
 import { HYBRID_FILTER_XPATH, signHybridResponse } from '../../lib/hybrid';
 import { verifyRootSignature } from '../../lib/validateSignature';
 import { parseFromString } from '../../lib/utils';
-import { PROTOCOL_NS, RESPONSE_XPATH, buildAssertion, buildResponse } from '../helpers/fixtures';
+import {
+  ASSERTION_XPATH,
+  PROTOCOL_NS,
+  RESPONSE_XPATH,
+  buildAssertion,
+  buildResponse,
+} from '../helpers/fixtures';
 
 const validXml =
   '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Issuer>me</saml:Issuer></saml:Assertion>';
@@ -788,6 +794,35 @@ describe('signHybridResponse', function () {
     assert.throws(() => signHybridResponse(buildResponse(buildAssertion()), keys('ecdsaP256Key.pem')), {
       message: 'postQuantum.privateKey must be an ML-DSA key',
     });
+  });
+
+  it('refuses an ML-DSA key as the classical key', function () {
+    assert.throws(
+      () =>
+        signHybridResponse(buildResponse(buildAssertion()), {
+          ...keys(),
+          classical: { privateKey: asset('mldsa44Key.pem'), publicKey: asset('mldsa44Cert.crt') },
+        }),
+      { message: 'classical.privateKey must not be an ML-DSA key' }
+    );
+  });
+
+  it('keeps a carriage return in the signed Assertion as a character reference', function () {
+    const assertion = buildAssertion({
+      attributes:
+        '<saml:AttributeStatement><saml:Attribute Name="note"><saml:AttributeValue>a&#xD;b</saml:AttributeValue>' +
+        '</saml:Attribute></saml:AttributeStatement>',
+    });
+    const signedAssertion = sign(assertion, signingKey, publicKey, ASSERTION_XPATH);
+    const signed = signHybridResponse(buildResponse(signedAssertion), keys());
+    assert(signed.includes('a&#xD;b'));
+    const verifier = new SignedXml({ publicCert: publicKey });
+    const root = parseFromString(signed)!.documentElement as unknown as Element;
+    const assertionSignature = root
+      .getElementsByTagNameNS('urn:oasis:names:tc:SAML:2.0:assertion', 'Assertion')[0]
+      .getElementsByTagNameNS(XMLDSIG, 'Signature')[0];
+    verifier.loadSignature(assertionSignature as unknown as Node);
+    assert.strictEqual(verifier.checkSignature(signed), true);
   });
 
   it('refuses anything but a samlp:Response with an ID and an Issuer', function () {

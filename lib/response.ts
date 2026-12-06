@@ -153,7 +153,12 @@ const validate = async (
 
   if (options.postQuantum) {
     try {
-      verifyPostQuantumSignature(originalAssertion, options.postQuantum);
+      if (
+        verifyPostQuantumSignature(originalAssertion, options.postQuantum) &&
+        !rootSignatureCoversResponse(originalAssertion, options, signatureOptions)
+      ) {
+        throw new Error('the Response signature does not verify');
+      }
     } catch (e) {
       const error = new WrapError('Invalid post-quantum signature.');
       error.inner = e as Error;
@@ -280,6 +285,25 @@ const rootSignatureCoversCiphertext = (
     root.ownerDocument
   ) as Node[];
   return covering.length > 0;
+};
+
+// The ML-DSA signature leaves out the root signatures, so a hybrid Response
+// also needs the classical signature over the Response itself.
+const rootSignatureCoversResponse = (
+  original: string,
+  options: ValidateOptions,
+  signatureOptions: ValidateSignatureOptions
+): boolean => {
+  let signed: string | null;
+  try {
+    signed = verifyRootSignature(original, options.publicKey, options.thumbprint, signatureOptions);
+  } catch {
+    return false;
+  }
+  // IDs are unique, or xml-crypto refuses the document, so the same ID means
+  // the same element.
+  const id = signed ? parseFromString(signed)?.documentElement?.getAttribute('ID') : undefined;
+  return !!id && id === parseFromString(sanitizeXML(original))?.documentElement?.getAttribute('ID');
 };
 
 // Verify the signature; a thrown verification error becomes "Invalid
