@@ -5,7 +5,7 @@ import { sign } from '../../lib/sign';
 import { validateSignature } from '../../lib/validateSignature';
 import { stripCertHeaderAndFooter } from '../../lib/cert';
 import { thumbprint } from '../../lib/utils';
-import { registerAlgorithms, signDetached, signingAlgorithmFor } from '../../lib/algorithms';
+import { registerAlgorithms, signDetached, signingAlgorithmFor, verifyDetached } from '../../lib/algorithms';
 import { SignedXml } from 'xml-crypto';
 import fs from 'fs';
 
@@ -321,6 +321,184 @@ describe('sign.ts algorithm choice', function () {
     });
   });
 
+  describe('verifyDetached', function () {
+    const message = 'SAMLRequest=fZJNT8MwDIb%2FSpX7mjZb2RqtlYp2QBoS0sTB&RelayState=abc&SigAlg=x';
+    const RSA_SHA1 = 'http://www.w3.org/2000/09/xmldsig#rsa-sha1';
+    const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+    const RSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384';
+    const ECDSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256';
+    const PSS_SHA256 = 'http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1';
+    const ML_DSA_65 = 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65';
+
+    const cases = [
+      { name: 'RSA', key: 'testIdpKey.pem', cert: 'testIdpCert.crt' },
+      { name: 'RSA-PSS', key: 'rsaPssKey.pem', cert: 'rsaPssCert.crt' },
+      { name: 'RSA-PSS on SHA-384', key: 'rsaPssSha384Key.pem', cert: 'rsaPssSha384Cert.crt' },
+      { name: 'ECDSA P-256', key: 'ecdsaP256Key.pem', cert: 'ecdsaP256Cert.crt' },
+      { name: 'ECDSA P-384', key: 'ecdsaP384Key.pem', cert: 'ecdsaP384Cert.crt' },
+      { name: 'ECDSA P-521', key: 'ecdsaP521Key.pem', cert: 'ecdsaP521Cert.crt' },
+      { name: 'ML-DSA-44', key: 'mldsa44Key.pem', cert: 'mldsa44Cert.crt' },
+      { name: 'ML-DSA-65', key: 'mldsa65Key.pem', cert: 'mldsa65Cert.crt' },
+      { name: 'ML-DSA-87', key: 'mldsa87Key.pem', cert: 'mldsa87Cert.crt' },
+    ];
+
+    for (const { name, key, cert } of cases) {
+      it(`verifies what signDetached signs with ${name}, and nothing else`, function () {
+        const { signatureAlgorithm, signature } = signDetached(message, asset(key));
+        assert.strictEqual(verifyDetached(message, signature, signatureAlgorithm, asset(cert)), true);
+        assert.strictEqual(
+          verifyDetached(Buffer.from(message), signature, signatureAlgorithm, asset(cert)),
+          true
+        );
+        assert.strictEqual(
+          verifyDetached(message.replace('abc', 'abd'), signature, signatureAlgorithm, asset(cert)),
+          false
+        );
+      });
+    }
+
+    it('takes the certificate as PEM, as bare base64, as a public key or as a KeyObject', function () {
+      const { signatureAlgorithm, signature } = signDetached(message, asset('ecdsaP384Key.pem'));
+      const cert = asset('ecdsaP384Cert.crt');
+      const publicKey = crypto.createPublicKey(cert);
+      for (const key of [
+        cert,
+        stripCertHeaderAndFooter(cert),
+        stripCertHeaderAndFooter(cert).replace(/\s/g, ''),
+        publicKey.export({ type: 'spki', format: 'pem' }) as string,
+        publicKey,
+      ]) {
+        assert.strictEqual(verifyDetached(message, signature, signatureAlgorithm, key), true);
+      }
+    });
+
+    it('verifies RSA-SHA384', function () {
+      const signature = crypto
+        .sign('sha384', Buffer.from(message), asset('testIdpKey.pem'))
+        .toString('base64');
+      assert.strictEqual(verifyDetached(message, signature, RSA_SHA384, asset('testIdpCert.crt')), true);
+    });
+
+    it('does not verify a signature made with another key type than its URI names', function () {
+      const der = (key: string) => crypto.sign('sha256', Buffer.from(message), asset(key)).toString('base64');
+      // Node.js picks the scheme from the key, so each of these verifies with crypto.verify alone.
+      assert.strictEqual(
+        verifyDetached(message, der('ecdsaP256Key.pem'), RSA_SHA256, asset('ecdsaP256Cert.crt')),
+        false
+      );
+      assert.strictEqual(
+        verifyDetached(message, der('rsaPssKey.pem'), RSA_SHA256, asset('rsaPssCert.crt')),
+        false
+      );
+      assert.strictEqual(
+        verifyDetached(message, der('testIdpKey.pem'), ECDSA_SHA256, asset('testIdpCert.crt')),
+        false
+      );
+      const { signature } = signDetached(message, asset('mldsa65Key.pem'));
+      assert.strictEqual(verifyDetached(message, signature, ML_DSA_65, asset('mldsa44Cert.crt')), false);
+    });
+
+    it('returns false for a malformed signature', function () {
+      for (const [algorithm, cert] of [
+        [RSA_SHA256, 'testIdpCert.crt'],
+        [PSS_SHA256, 'rsaPssCert.crt'],
+        [ECDSA_SHA256, 'ecdsaP256Cert.crt'],
+        [ML_DSA_65, 'mldsa65Cert.crt'],
+      ]) {
+        for (const signature of ['', 'AAAA', '!!not base64!!']) {
+          assert.strictEqual(verifyDetached(message, signature, algorithm, asset(cert)), false);
+        }
+      }
+    });
+
+    it('refuses RSA-SHA1 unless the allowlist names it', function () {
+      const signature = crypto.sign('sha1', Buffer.from(message), asset('testIdpKey.pem')).toString('base64');
+      assert.throws(() => verifyDetached(message, signature, RSA_SHA1, asset('testIdpCert.crt')), {
+        message: `signature algorithm '${RSA_SHA1}' is not allowed`,
+      });
+      assert.strictEqual(
+        verifyDetached(message, signature, RSA_SHA1, asset('testIdpCert.crt'), {
+          allowedSignatureAlgorithms: [RSA_SHA1],
+        }),
+        true
+      );
+    });
+
+    it('refuses an algorithm outside the allowlist', function () {
+      const { signatureAlgorithm, signature } = signDetached(message, asset('ecdsaP256Key.pem'));
+      assert.throws(
+        () =>
+          verifyDetached(message, signature, signatureAlgorithm, asset('ecdsaP256Cert.crt'), {
+            allowedSignatureAlgorithms: [RSA_SHA256],
+          }),
+        { message: `signature algorithm '${signatureAlgorithm}' is not allowed` }
+      );
+      assert.throws(
+        () =>
+          verifyDetached(message, signature, signatureAlgorithm, asset('ecdsaP256Cert.crt'), {
+            allowedSignatureAlgorithms: [],
+          }),
+        { message: `signature algorithm '${signatureAlgorithm}' is not allowed` }
+      );
+    });
+
+    it('refuses an algorithm it does not implement, even when the allowlist names it', function () {
+      for (const uri of [
+        'http://www.w3.org/2000/09/xmldsig#hmac-sha1',
+        'http://www.w3.org/2001/04/xmldsig-more#hmac-sha256',
+        'urn:unknown',
+        'constructor',
+        '__proto__',
+        'toString',
+      ]) {
+        assert.throws(
+          () =>
+            verifyDetached(message, 'AAAA', uri, asset('testIdpCert.crt'), {
+              allowedSignatureAlgorithms: [uri],
+            }),
+          { message: `signature algorithm '${uri}' is not supported` }
+        );
+        assert.throws(() => verifyDetached(message, 'AAAA', uri, asset('testIdpCert.crt')), {
+          message: `signature algorithm '${uri}' is not supported`,
+        });
+      }
+    });
+
+    it('verifies ML-DSA with the given context', function () {
+      const context = Buffer.from('urn:example:saml-redirect');
+      const signature = crypto
+        .sign(null, Buffer.from(message), { key: crypto.createPrivateKey(asset('mldsa65Key.pem')), context })
+        .toString('base64');
+      const cert = asset('mldsa65Cert.crt');
+      assert.strictEqual(
+        verifyDetached(message, signature, ML_DSA_65, cert, { signatureContext: context }),
+        true
+      );
+      assert.strictEqual(
+        verifyDetached(message, signature, ML_DSA_65, cert, {
+          signatureContext: 'urn:example:saml-redirect',
+        }),
+        true
+      );
+      assert.strictEqual(verifyDetached(message, signature, ML_DSA_65, cert), false);
+      const { signature: empty } = signDetached(message, asset('mldsa65Key.pem'));
+      assert.strictEqual(
+        verifyDetached(message, empty, ML_DSA_65, cert, { signatureContext: context }),
+        false
+      );
+      assert.throws(
+        () => verifyDetached(message, empty, ML_DSA_65, cert, { signatureContext: Buffer.alloc(256) }),
+        {
+          message: 'signatureContext must be at most 255 octets',
+        }
+      );
+    });
+
+    it('throws for a key it cannot read', function () {
+      assert.throws(() => verifyDetached(message, 'AAAA', RSA_SHA256, 'not a key'));
+    });
+  });
+
   it('reports the algorithm for a key, for signing outside XML', function () {
     assert.deepStrictEqual(signingAlgorithmFor(signingKey), {
       signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
@@ -378,6 +556,85 @@ describe('sign.ts algorithm choice', function () {
     });
   }
 
+  describe('signatureContext', function () {
+    const key = asset('mldsa65Key.pem');
+    const cert = asset('mldsa65Cert.crt');
+    const context = 'urn:example:saml';
+
+    it('writes the context in a SignatureContext inside SignatureMethod and signs with it', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: context });
+      assert(
+        signed.includes(
+          '<SignatureMethod Algorithm="http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65">' +
+            '<dsig-more26:SignatureContext xmlns:dsig-more26="http://www.w3.org/2026/08/xmldsig-more#">' +
+            Buffer.from(context).toString('base64') +
+            '</dsig-more26:SignatureContext></SignatureMethod>'
+        )
+      );
+      assert(validateSignature(signed, cert, null, { signatureContext: context }));
+      assert(validateSignature(signed, cert, null, { signatureContext: Buffer.from(context) }));
+      assert(validateSignature(signed, cert, null));
+      assert.throws(() => validateSignature(signed, cert, null, { signatureContext: 'urn:example:other' }), {
+        message: 'invalid signature: SignatureContext does not match the expected context',
+      });
+    });
+
+    it('signs with the context, not only names it', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: context });
+      const emptied = signed.replace(
+        /<dsig-more26:SignatureContext [^>]*>[^<]*<\/dsig-more26:SignatureContext>/,
+        ''
+      );
+      assert.notStrictEqual(emptied, signed);
+      assert.throws(() => validateSignature(emptied, cert, null), {
+        message: /^invalid signature: the signature value .* is incorrect$/,
+      });
+    });
+
+    it('writes no SignatureContext for the empty context', function () {
+      const signed = sign(validXml, key, cert, assertionXPath, { signatureContext: '' });
+      assert(!signed.includes('SignatureContext'));
+      assert(validateSignature(signed, cert, null, { signatureContext: '' }));
+    });
+
+    it('refuses a context with a key whose algorithm takes none', function () {
+      assert.throws(
+        () => sign(validXml, signingKey, publicKey, assertionXPath, { signatureContext: context }),
+        {
+          message:
+            "signatureContext is only allowed with ML-DSA, not 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'",
+        }
+      );
+    });
+
+    it('refuses a context longer than 255 octets', function () {
+      assert.throws(
+        () => sign(validXml, key, cert, assertionXPath, { signatureContext: Buffer.alloc(256) }),
+        {
+          message: 'signatureContext must be at most 255 octets',
+        }
+      );
+    });
+
+    it('signs detached data with the context', function () {
+      const { signature } = signDetached('data', key, { signatureContext: context });
+      const publicKey = crypto.createPublicKey(cert);
+      assert(
+        crypto.verify(
+          null,
+          Buffer.from('data'),
+          { key: publicKey, context: Buffer.from(context) },
+          Buffer.from(signature, 'base64')
+        )
+      );
+      assert(!crypto.verify(null, Buffer.from('data'), publicKey, Buffer.from(signature, 'base64')));
+      assert.throws(() => signDetached('data', signingKey, { signatureContext: context }), {
+        message:
+          "signatureContext is only allowed with ML-DSA, not 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'",
+      });
+    });
+  });
+
   it('does not verify an ML-DSA signature against a certificate of another parameter set', function () {
     const signed = sign(validXml, asset('mldsa65Key.pem'), asset('mldsa65Cert.crt'), assertionXPath);
     assert.throws(() => validateSignature(signed, asset('mldsa44Cert.crt'), null), {
@@ -399,6 +656,28 @@ describe('sign.ts algorithm choice', function () {
     });
     sig.computeSignature(validXml);
     assert.throws(() => validateSignature(sig.getSignedXml(), asset('testIdpCert.crt'), null), {
+      message: /^invalid signature: the signature value .* is incorrect$/,
+    });
+  });
+
+  it('verifies RSA-SHA384 XML signatures, only with an RSA certificate', function () {
+    const signedWith = (key: string) => {
+      const sig = new SignedXml({
+        privateKey: asset(key),
+        signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384',
+        canonicalizationAlgorithm: 'http://www.w3.org/2001/10/xml-exc-c14n#',
+      });
+      registerAlgorithms(sig);
+      sig.addReference({
+        xpath: assertionXPath,
+        transforms: ['http://www.w3.org/2000/09/xmldsig#enveloped-signature'],
+        digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
+      });
+      sig.computeSignature(validXml);
+      return sig.getSignedXml();
+    };
+    assert(validateSignature(signedWith('testIdpKey.pem'), asset('testIdpCert.crt'), null));
+    assert.throws(() => validateSignature(signedWith('ecdsaP384Key.pem'), asset('ecdsaP384Cert.crt'), null), {
       message: /^invalid signature: the signature value .* is incorrect$/,
     });
   });
