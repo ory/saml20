@@ -1,4 +1,5 @@
 import type { ValidateSignatureOptions } from './validateSignature';
+import type { PostQuantumOptions } from './hybrid';
 
 export interface SAMLReq {
   ssoUrl?: string;
@@ -102,4 +103,8 @@ export interface ValidateOptions extends ValidateSignatureOptions {
   // A response whose assertion and response are both signed costs one more
   // signature verification; every other response costs nothing extra.
   reportEncryption?: boolean;
+  // Verify the ML-DSA signature of a hybrid Response (see signHybridResponse).
+  // When set, an ML-DSA signature that is present must verify, whether or not
+  // it is required. When unset, only the classical signature is checked.
+  postQuantum?: PostQuantumOptions;
 }

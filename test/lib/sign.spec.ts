@@ -8,6 +8,16 @@ import { thumbprint } from '../../lib/utils';
 import { registerAlgorithms, signDetached, signingAlgorithmFor, verifyDetached } from '../../lib/algorithms';
 import { SignedXml } from 'xml-crypto';
 import fs from 'fs';
+import { HYBRID_FILTER_XPATH, signHybridResponse } from '../../lib/hybrid';
+import { verifyRootSignature } from '../../lib/validateSignature';
+import { parseFromString } from '../../lib/utils';
+import {
+  ASSERTION_XPATH,
+  PROTOCOL_NS,
+  RESPONSE_XPATH,
+  buildAssertion,
+  buildResponse,
+} from '../helpers/fixtures';
 
 const validXml =
   '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Issuer>me</saml:Issuer></saml:Assertion>';
@@ -691,6 +701,169 @@ describe('sign.ts algorithm choice', function () {
   it('refuses an EC key on another curve', function () {
     assert.throws(() => sign(validXml, asset('ecdsaSecp256k1Key.pem'), publicKey, assertionXPath), {
       message: "Unsupported signing key: EC curve 'secp256k1' is not one of P-256, P-384 or P-521",
+    });
+  });
+});
+
+describe('signHybridResponse', function () {
+  const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+  const XMLDSIG = 'http://www.w3.org/2000/09/xmldsig#';
+  const FILTER2 = 'http://www.w3.org/2002/06/xmldsig-filter2';
+  const keys = (pqKey = 'mldsa65Key.pem', signatureContext?: string) => ({
+    classical: { privateKey: signingKey, publicKey },
+    postQuantum: { privateKey: asset(pqKey), publicKey: asset('mldsa65Cert.crt'), signatureContext },
+  });
+  const elements = (node: Node) =>
+    Array.from(node.childNodes).filter((child): child is Element => child.nodeType === 1);
+
+  it('puts the ML-DSA signature in samlp:Extensions and the classical one at the root', function () {
+    const signed = signHybridResponse(buildResponse(buildAssertion()), keys());
+    const root = parseFromString(signed)!.documentElement as unknown as Element;
+    assert.deepStrictEqual(
+      elements(root).map((e) => `${e.namespaceURI} ${e.localName}`),
+      [
+        'urn:oasis:names:tc:SAML:2.0:assertion Issuer',
+        `${XMLDSIG} Signature`,
+        `${PROTOCOL_NS} Extensions`,
+        `${PROTOCOL_NS} Status`,
+        'urn:oasis:names:tc:SAML:2.0:assertion Assertion',
+      ]
+    );
+    const [pq, ...others] = elements(elements(root)[2]);
+    assert.strictEqual(others.length, 0);
+    assert.strictEqual(pq.namespaceURI, XMLDSIG);
+    assert.strictEqual(pq.localName, 'Signature');
+
+    const [signedInfo] = elements(pq);
+    const [c14n, method, reference, ...more] = elements(signedInfo);
+    assert.strictEqual(more.length, 0);
+    assert.strictEqual(c14n.getAttribute('Algorithm'), 'http://www.w3.org/2001/10/xml-exc-c14n#');
+    assert.strictEqual(method.getAttribute('Algorithm'), 'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65');
+    assert.strictEqual(reference.getAttribute('URI'), '#_response-1');
+    const [transforms] = elements(reference);
+    const list = elements(transforms);
+    assert.deepStrictEqual(
+      list.map((t) => t.getAttribute('Algorithm')),
+      [
+        'http://www.w3.org/2000/09/xmldsig#enveloped-signature',
+        FILTER2,
+        'http://www.w3.org/2001/10/xml-exc-c14n#',
+      ]
+    );
+    const [xpath, ...extra] = elements(list[1]);
+    assert.strictEqual(extra.length, 0);
+    assert.strictEqual(xpath.namespaceURI, FILTER2);
+    assert.strictEqual(xpath.localName, 'XPath');
+    assert.strictEqual(xpath.getAttribute('Filter'), 'subtract');
+    assert.strictEqual(xpath.textContent, HYBRID_FILTER_XPATH);
+    assert(pq.getElementsByTagNameNS(XMLDSIG, 'X509Certificate')[0].textContent!.length > 0);
+  });
+
+  it('produces a Response whose classical signature verifies on its own', function () {
+    const signed = signHybridResponse(buildResponse(buildAssertion()), keys());
+    assert(verifyRootSignature(signed, publicKey, null)?.startsWith('<samlp:Response'));
+  });
+
+  it('reuses an existing samlp:Extensions', function () {
+    const response = buildResponse(buildAssertion()).replace(
+      '</saml:Issuer>',
+      '</saml:Issuer><samlp:Extensions><x:Note xmlns:x="urn:x">kept</x:Note></samlp:Extensions>'
+    );
+    const signed = signHybridResponse(response, keys());
+    const root = parseFromString(signed)!.documentElement as unknown as Element;
+    const extensions = root.getElementsByTagNameNS(PROTOCOL_NS, 'Extensions');
+    assert.strictEqual(extensions.length, 1);
+    assert.deepStrictEqual(
+      elements(extensions[0]).map((e) => e.localName),
+      ['Note', 'Signature']
+    );
+  });
+
+  it('writes the SignatureContext when one is given', function () {
+    const signed = signHybridResponse(buildResponse(buildAssertion()), keys('mldsa65Key.pem', 'saml-hybrid'));
+    const root = parseFromString(signed)!.documentElement as unknown as Element;
+    const contexts = root.getElementsByTagNameNS(
+      'http://www.w3.org/2026/08/xmldsig-more#',
+      'SignatureContext'
+    );
+    assert.strictEqual(contexts.length, 1);
+    assert.strictEqual(contexts[0].textContent, Buffer.from('saml-hybrid').toString('base64'));
+  });
+
+  it('refuses a post-quantum key that is not ML-DSA', function () {
+    assert.throws(() => signHybridResponse(buildResponse(buildAssertion()), keys('ecdsaP256Key.pem')), {
+      message: 'postQuantum.privateKey must be an ML-DSA key',
+    });
+  });
+
+  it('refuses an ML-DSA key as the classical key', function () {
+    assert.throws(
+      () =>
+        signHybridResponse(buildResponse(buildAssertion()), {
+          ...keys(),
+          classical: { privateKey: asset('mldsa44Key.pem'), publicKey: asset('mldsa44Cert.crt') },
+        }),
+      { message: 'classical.privateKey must not be an ML-DSA key' }
+    );
+  });
+
+  it('keeps a carriage return in the signed Assertion as a character reference', function () {
+    const assertion = buildAssertion({
+      attributes:
+        '<saml:AttributeStatement><saml:Attribute Name="note"><saml:AttributeValue>a&#xD;b</saml:AttributeValue>' +
+        '</saml:Attribute></saml:AttributeStatement>',
+    });
+    const signedAssertion = sign(assertion, signingKey, publicKey, ASSERTION_XPATH);
+    const signed = signHybridResponse(buildResponse(signedAssertion), keys());
+    assert(signed.includes('a&#xD;b'));
+    const verifier = new SignedXml({ publicCert: publicKey });
+    const root = parseFromString(signed)!.documentElement as unknown as Element;
+    const assertionSignature = root
+      .getElementsByTagNameNS('urn:oasis:names:tc:SAML:2.0:assertion', 'Assertion')[0]
+      .getElementsByTagNameNS(XMLDSIG, 'Signature')[0];
+    verifier.loadSignature(assertionSignature as unknown as Node);
+    assert.strictEqual(verifier.checkSignature(signed), true);
+  });
+
+  it('refuses anything but a samlp:Response with an ID and an Issuer', function () {
+    assert.throws(() => signHybridResponse(buildAssertion(), keys()), {
+      message: 'signHybridResponse signs only a samlp:Response',
+    });
+    assert.throws(
+      () => signHybridResponse(buildResponse(buildAssertion()).replace(' ID="_response-1"', ''), keys()),
+      { message: 'The Response has no ID' }
+    );
+    assert.throws(
+      () =>
+        signHybridResponse(
+          buildResponse(buildAssertion()).replace(/<saml:Issuer>[^<]*<\/saml:Issuer>/, ''),
+          keys()
+        ),
+      { message: 'The Response has no Issuer' }
+    );
+  });
+
+  it('refuses a Response that is already signed', function () {
+    const signed = sign(buildResponse(buildAssertion()), signingKey, publicKey, RESPONSE_XPATH);
+    assert.throws(() => signHybridResponse(signed, keys()), { message: 'The Response is already signed' });
+    const hybrid = signHybridResponse(buildResponse(buildAssertion()), keys());
+    const pqOnly = hybrid.replace(
+      /<Signature xmlns="[^"]+"><SignedInfo>[\s\S]*?<\/Signature>(?=<samlp:Extensions)/,
+      ''
+    );
+    assert.notStrictEqual(pqOnly, hybrid);
+    assert.throws(() => signHybridResponse(pqOnly, keys()), {
+      message: 'samlp:Extensions already holds a Signature',
+    });
+  });
+
+  it('refuses a Response with more than one samlp:Extensions', function () {
+    const response = buildResponse(buildAssertion()).replace(
+      '</saml:Issuer>',
+      '</saml:Issuer><samlp:Extensions/><samlp:Extensions/>'
+    );
+    assert.throws(() => signHybridResponse(response, keys()), {
+      message: 'The Response has more than one samlp:Extensions',
     });
   });
 });
