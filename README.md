@@ -146,7 +146,7 @@ url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURICom
 - `allowedSignatureAlgorithms` — accepted signature algorithm URIs. When omitted, every algorithm in the table above is accepted, and RSA-SHA384 and RSA-SHA512; RSA-SHA1 is accepted only when this list names it.
 - `signatureContext` — the context ML-DSA signatures are verified with, as for `validateSignature`. Defaults to the empty context.
 
-To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` (or `SAMLResponse`), `RelayState` when present and `SigAlg`, in that order. Refuse a query that repeats one of these parameters, then URL-decode only `SigAlg` and `Signature`:
+To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` or `SAMLResponse`, whichever the message carries, then `RelayState` when present, then `SigAlg`. Refuse a query that repeats a parameter, carries both or neither message parameter, or lacks `SigAlg` or `Signature`. URL-decode only `SigAlg` and `Signature`:
 
 ```javascript
 const raw = new Map();
@@ -157,7 +157,11 @@ for (const pair of rawQuery.split('&')) {
   }
   raw.set(name, pair.slice(name.length + 1));
 }
-const signed = ['SAMLRequest', 'RelayState', 'SigAlg']
+const messages = ['SAMLRequest', 'SAMLResponse'].filter((name) => raw.has(name));
+if (messages.length !== 1 || !raw.has('SigAlg') || !raw.has('Signature')) {
+  throw new Error('not a signed HTTP-Redirect message');
+}
+const signed = [messages[0], 'RelayState', 'SigAlg']
   .filter((name) => raw.has(name))
   .map((name) => `${name}=${raw.get(name)}`)
   .join('&');
