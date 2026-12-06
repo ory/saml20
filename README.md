@@ -146,16 +146,17 @@ url.search = `${existing ? `${existing}&` : ''}${query}&Signature=${encodeURICom
 - `allowedSignatureAlgorithms` — accepted signature algorithm URIs. When omitted, every algorithm in the table above is accepted, and RSA-SHA384 and RSA-SHA512; RSA-SHA1 is accepted only when this list names it.
 - `signatureContext` — the context ML-DSA signatures are verified with, as for `validateSignature`. Defaults to the empty context.
 
-To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` or `SAMLResponse`, whichever the message carries, then `RelayState` when present, then `SigAlg`. Refuse a query that repeats a parameter, carries both or neither message parameter, or lacks `SigAlg` or `Signature`. URL-decode only `SigAlg` and `Signature`:
+To verify an HTTP-Redirect message, rebuild the signed string from the query exactly as it arrived, before any URL decoding: `SAMLRequest` or `SAMLResponse`, whichever the message carries, then `RelayState` when present, then `SigAlg`. Compare parameter names after URL-decoding them, so `%53AMLResponse` counts as `SAMLResponse`. Refuse a query that repeats a parameter, carries both or neither message parameter, or lacks `SigAlg` or `Signature`. URL-decode only `SigAlg` and `Signature`:
 
 ```javascript
 const raw = new Map();
 for (const pair of rawQuery.split('&')) {
-  const [name] = pair.split('=', 1);
+  const [rawName] = pair.split('=', 1);
+  const name = decodeURIComponent(rawName);
   if (raw.has(name)) {
     throw new Error(`${name} is repeated`);
   }
-  raw.set(name, pair.slice(name.length + 1));
+  raw.set(name, pair.slice(rawName.length + 1));
 }
 const messages = ['SAMLRequest', 'SAMLResponse'].filter((name) => raw.has(name));
 if (messages.length !== 1 || !raw.has('SigAlg') || !raw.has('Signature')) {
