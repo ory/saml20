@@ -181,8 +181,8 @@ const reference: Record<string, string> = {
 // comments and processing instructions are copied as they are. Newer
 // xmlbuilder2 releases write these references themselves in decimal form;
 // they are rewritten to the hex form so the output does not depend on the
-// version. A literal & in a value is always escaped, so a decimal reference
-// outside an opaque section can only come from the serializer. One pass:
+// version. Either form stands for the same character, so the rewrite never
+// changes what a parser reads. One pass:
 // every opener is looked up once.
 const escapeNormalizedWhitespace = (xml: string): string => {
   let out = '';
