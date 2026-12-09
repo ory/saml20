@@ -163,7 +163,14 @@ const illegalChar =
   // oxlint-disable-next-line no-control-regex -- the control characters are the point
   /[\0-\x08\x0B\f\x0E-\x1F\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/;
 
-const reference: Record<string, string> = { '\t': '&#x9;', '\n': '&#xA;', '\r': '&#xD;' };
+const reference: Record<string, string> = {
+  '\t': '&#x9;',
+  '\n': '&#xA;',
+  '\r': '&#xD;',
+  '&#9;': '&#x9;',
+  '&#10;': '&#xA;',
+  '&#13;': '&#xD;',
+};
 
 // Writes a carriage return, and a tab or line feed inside a start tag, as a
 // character reference: a receiving parser normalizes the literal characters
@@ -171,7 +178,11 @@ const reference: Record<string, string> = { '\t': '&#x9;', '\n': '&#xA;', '\r': 
 // single space between attributes can only come from an attribute value;
 // xmlbuilder2 escapes > there and < in text. A CDATA section is split around
 // a carriage return, since end-of-line normalization applies there too;
-// comments and processing instructions are copied as they are. One pass:
+// comments and processing instructions are copied as they are. Newer
+// xmlbuilder2 releases write these references themselves in decimal form;
+// they are rewritten to the hex form so the output does not depend on the
+// version. Either form stands for the same character, so the rewrite never
+// changes what a parser reads. One pass:
 // every opener is looked up once.
 const escapeNormalizedWhitespace = (xml: string): string => {
   let out = '';
@@ -179,7 +190,7 @@ const escapeNormalizedWhitespace = (xml: string): string => {
   for (;;) {
     const open = xml.indexOf('<', at);
     const chunk = open === -1 ? xml.slice(at) : xml.slice(at, open);
-    out += chunk.replace(/\r/g, reference['\r']);
+    out += chunk.replace(/\r|&#13;/g, reference['\r']);
     if (open === -1) {
       return out;
     }
@@ -191,7 +202,7 @@ const escapeNormalizedWhitespace = (xml: string): string => {
     const tag = xml.slice(open, end + close.length);
     out +=
       close === '>'
-        ? tag.replace(/[\t\n\r]/g, (c) => reference[c])
+        ? tag.replace(/[\t\n\r]|&#(?:9|10|13);/g, (c) => reference[c])
         : close === ']]>'
           ? tag.replace(/\r/g, `]]>${reference['\r']}<![CDATA[`)
           : tag;
