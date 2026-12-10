@@ -109,7 +109,7 @@ var signedXml = saml.validateSignature(xml, publicKey, null, {
 
 | Signing key                                    | SignatureMethod                                                                  | DigestMethod                |
 | ---------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------- |
-| RSA                                            | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`                              | SHA-256                     |
+| RSA                                            | `http://www.w3.org/2001/04/xmldsig-more#rsa-sha256` (see `rsaDigest` below)      | SHA-256                     |
 | RSA-PSS, unrestricted or restricted to SHA-256 | `http://www.w3.org/2007/05/xmldsig-more#sha256-rsa-MGF1`                         | SHA-256                     |
 | RSA-PSS restricted to SHA-384 or SHA-512       | `http://www.w3.org/2007/05/xmldsig-more#sha384-rsa-MGF1` or `#sha512-rsa-MGF1`   | SHA-384 or SHA-512          |
 | EC on P-256                                    | `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`                            | SHA-256                     |
@@ -119,11 +119,32 @@ var signedXml = saml.validateSignature(xml, publicKey, null, {
 
 ML-DSA follows [draft-eastlake-rfc9231bis-xmlsec-uris](https://datatracker.ietf.org/doc/draft-eastlake-rfc9231bis-xmlsec-uris/): pure ML-DSA over the canonical `SignedInfo`, signed with the empty context unless `sign(xml, key, cert, xPath, { signatureContext })` names one. A non-empty context is written as a base64 `SignatureContext` element inside `SignatureMethod`, so it is signed too; other key types refuse a context. Verification follows section 3.3.17: the context comes from the `signatureContext` option when given, and from the `SignatureContext` element (in the `http://www.w3.org/2026/08/xmldsig-more#` namespace, inside `SignatureMethod`) otherwise. The element must be base64, at most 255 octets and appear at most once; it is only allowed with ML-DSA, and an element with that name in any other namespace is ignored. ML-DSA needs Node.js 24.8 or later.
 
+#### Choosing the RSA hash and a minimum RSA key size
+
+Two options change how a key signs. Both are opt-in: leave them out and every signature is made exactly as before. `sign(xml, key, cert, xPath, options)`, `createSAMLResponse({ ..., rsaDigest, minRsaKeyBits })`, `request({ ..., rsaDigest, minRsaKeyBits })`, `signHybridResponse(xml, { classical: { privateKey, publicKey, rsaDigest, minRsaKeyBits }, postQuantum })`, `signDetached(data, key, options)` and `signingAlgorithmFor(key, options)` all take them. `createSAMLResponse()` applies them to the Assertion and Response signatures, and to the classical half of a hybrid signature.
+
+- `rsaDigest` — the hash a plain RSA key signs with, as RSASSA-PKCS1-v1_5: `'sha256'` (the default, `rsa-sha256`), `'sha384'` (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha384`) or `'sha512'` (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha512`). The Reference digest follows it: `http://www.w3.org/2001/04/xmldsig-more#sha384` or `http://www.w3.org/2001/04/xmlenc#sha512`. `'sha384'` and `'sha512'` are refused for any other key type (`rsaDigest 'sha384' needs an RSA key, not 'ec'`), because RSA-PSS, EC and ML-DSA keys already fix their hash; `'sha256'` leaves them as they are. Any other value throws.
+- `minRsaKeyBits` — the smallest RSA or RSA-PSS modulus to sign with, in bits. A shorter key is refused (`Unsupported signing key: RSA key is 2048 bits, under the minimum of 3072`). Keys of other types are unaffected. It must be a positive whole number.
+
+CNSA 1.0 asks for RSA keys of at least 3072 bits with SHA-384, so an IdP with a plain RSA key can sign that way with:
+
+```javascript
+const xml = await saml.createSAMLResponse({
+  ...params,
+  privateKey,
+  publicKey,
+  rsaDigest: 'sha384',
+  minRsaKeyBits: 3072,
+});
+```
+
+Upgrade the receivers first. A receiver on this library verifies RSA-SHA512 by default, and RSA-SHA384 from 4.1.0 on; earlier releases reject RSA-SHA384. A receiver that passes `allowedSignatureAlgorithms` or `allowedHashAlgorithms` must add the URIs above.
+
 Any other key is refused with an error instead of producing a signature that verifiers would reject: Ed25519 and other key types, EC keys on other curves, and RSA-PSS keys whose restrictions the RSASSA-PSS URIs cannot express (an MGF1 hash that differs from the message hash, or a minimum salt longer than the digest).
 
-`saml.signingAlgorithmFor(privateKey)` returns `{ signatureAlgorithm, digestAlgorithm }` for a key without signing anything.
+`saml.signingAlgorithmFor(privateKey, { rsaDigest, minRsaKeyBits }?)` returns `{ signatureAlgorithm, digestAlgorithm }` for a key without signing anything.
 
-`saml.signDetached(data, privateKey, { signatureContext }?)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) PSS padding with a digest-length salt for RSASSA-PSS, and no pre-hash for ML-DSA. `signatureContext` is the ML-DSA context, as for `sign()`; the verifier must use the same one.
+`saml.signDetached(data, privateKey, { signatureContext, rsaDigest, minRsaKeyBits }?)` signs bytes outside XML, such as the HTTP-Redirect binding's query string, and returns `{ signatureAlgorithm, signature }`, with the signature in base64. Use it instead of `crypto.sign()`: it applies the encoding the URI requires, such as the raw `r || s` form for ECDSA (Node.js produces DER by default) PSS padding with a digest-length salt for RSASSA-PSS, and no pre-hash for ML-DSA. `signatureContext` is the ML-DSA context, as for `sign()`; the verifier must use the same one. Pass the same `rsaDigest` to `signingAlgorithmFor()` when building `SigAlg`.
 
 For the HTTP-Redirect binding (SAML bindings, section 3.4.4.1), the signature covers the query string `SAMLRequest=...&RelayState=...&SigAlg=...`, leaving out `RelayState` when there is none. `SAMLRequest` is the request XML compressed with raw DEFLATE (no zlib header), then base64-encoded, then URL-encoded. The XML itself is not signed in this binding, so call `request()` without `signingKey`. Parameters already in the SSO URL, such as `?tenant=example`, stay in the URL but are not signed:
 
@@ -184,7 +205,7 @@ A hybrid Response carries two signatures, so that forging it needs both a classi
 
 A verifier that knows only the classical signature verifies it and ignores `samlp:Extensions`. saml20 releases before the one that added hybrid signatures cannot: they may select the signature in `samlp:Extensions` and reject the Response. Check that an SP selects the root signature before sending it hybrid Responses.
 
-`saml.signHybridResponse(xml, { classical: { privateKey, publicKey }, postQuantum: { privateKey, publicKey, signatureContext? } })` signs a `samlp:Response` that has an ID and an Issuer and is not signed yet, creating `samlp:Extensions` after the Issuer when there is none. Sign the Assertion first if it is to be signed. `postQuantum.privateKey` must be an ML-DSA key, and `classical.privateKey` must not be one. `createSAMLResponse()` takes the same `postQuantum` keys.
+`saml.signHybridResponse(xml, { classical: { privateKey, publicKey, rsaDigest?, minRsaKeyBits? }, postQuantum: { privateKey, publicKey, signatureContext? } })` signs a `samlp:Response` that has an ID and an Issuer and is not signed yet, creating `samlp:Extensions` after the Issuer when there is none. Sign the Assertion first if it is to be signed. `postQuantum.privateKey` must be an ML-DSA key, and `classical.privateKey` must not be one. `createSAMLResponse()` takes the same `postQuantum` keys.
 
 `validate()` checks the ML-DSA signature when `postQuantum` is set:
 

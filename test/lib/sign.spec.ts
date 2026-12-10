@@ -867,3 +867,243 @@ describe('signHybridResponse', function () {
     });
   });
 });
+
+describe('rsaDigest', function () {
+  const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+  const assertionXPath = '/*[local-name(.)="Assertion"]';
+  const message = 'SAMLRequest=fZJNT8MwDIb%2FSpX7mjZb2RqtlYp2QBoS0sTB&RelayState=abc&SigAlg=x';
+
+  const cases = [
+    {
+      rsaDigest: 'sha256' as const,
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha256',
+      // The DER DigestInfo prefix of RFC 8017, section 9.2, note 1.
+      digestInfo: '3031300d060960864801650304020105000420',
+    },
+    {
+      rsaDigest: 'sha384' as const,
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#sha384',
+      digestInfo: '3041300d060960864801650304020205000430',
+    },
+    {
+      rsaDigest: 'sha512' as const,
+      signatureAlgorithm: 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512',
+      digestAlgorithm: 'http://www.w3.org/2001/04/xmlenc#sha512',
+      digestInfo: '3051300d060960864801650304020305000440',
+    },
+  ];
+
+  // Undo the RSA PKCS#1 v1.5 signature with the public key alone, without
+  // xml-crypto or crypto.verify, and check that it holds the DigestInfo for
+  // `hash` over `data`.
+  const assertPkcs1Signature = (
+    signature: string,
+    data: string,
+    cert: string,
+    hash: string,
+    prefix: string
+  ) => {
+    const publicKey = crypto.createPublicKey(cert);
+    const bytes = Buffer.from(signature, 'base64');
+    assert.strictEqual(bytes.length * 8, publicKey.asymmetricKeyDetails!.modulusLength);
+    const recovered = crypto.publicDecrypt(
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PADDING },
+      bytes
+    );
+    assert.strictEqual(
+      recovered.toString('hex'),
+      prefix + crypto.createHash(hash).update(data).digest('hex')
+    );
+  };
+
+  // The exclusive canonical form of this fixed document's SignedInfo, written
+  // out by hand: the default namespace on SignedInfo and no empty-element tags.
+  const canonicalSignedInfo = (signed: string) =>
+    /<SignedInfo>.*<\/SignedInfo>/s
+      .exec(signed)![0]
+      .replace('<SignedInfo>', '<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">')
+      .replace(/<(\w+)([^>]*?)\s*\/>/g, '<$1$2></$1>');
+
+  it('defaults to RSA-SHA256, as before', function () {
+    assert.deepStrictEqual(signingAlgorithmFor(signingKey), signingAlgorithmFor(signingKey, {}));
+    assert.deepStrictEqual(signingAlgorithmFor(signingKey), {
+      signatureAlgorithm: cases[0].signatureAlgorithm,
+      digestAlgorithm: cases[0].digestAlgorithm,
+    });
+  });
+
+  for (const { rsaDigest, signatureAlgorithm, digestAlgorithm, digestInfo } of cases) {
+    describe(rsaDigest, function () {
+      it('reports the matching signature and digest algorithms', function () {
+        assert.deepStrictEqual(signingAlgorithmFor(signingKey, { rsaDigest }), {
+          signatureAlgorithm,
+          digestAlgorithm,
+        });
+      });
+
+      it('signs XML with them, and the signature verifies', function () {
+        const signed = sign(validXml, signingKey, publicKey, assertionXPath, { rsaDigest });
+        assert(signed.includes(`<SignatureMethod Algorithm="${signatureAlgorithm}"/>`));
+        assert(signed.includes(`<DigestMethod Algorithm="${digestAlgorithm}"/>`));
+        assert(validateSignature(signed, publicKey, null));
+        assert(
+          validateSignature(signed, publicKey, null, {
+            allowedSignatureAlgorithms: [signatureAlgorithm],
+            allowedHashAlgorithms: [digestAlgorithm],
+          })
+        );
+        assert.throws(() => validateSignature(signed.replace('>me<', '>you<'), publicKey, null), {
+          message: 'invalid signature: the signature does not verify',
+        });
+      });
+
+      it('signs XML the way an independent verifier expects', function () {
+        const signed = sign(validXml, signingKey, publicKey, assertionXPath, { rsaDigest });
+        // The canonical Assertion without the enveloped Signature, with the Id
+        // xml-crypto adds for the Reference.
+        const canonicalAssertion = validXml.replace('assertion">', 'assertion" Id="_0">');
+        assert(signed.startsWith(canonicalAssertion.replace('</saml:Assertion>', '')));
+        const digestValue = /<DigestValue>([^<]+)<\/DigestValue>/.exec(signed)![1];
+        assert.strictEqual(
+          digestValue,
+          crypto.createHash(rsaDigest).update(canonicalAssertion).digest('base64')
+        );
+        const signatureValue = /<SignatureValue>([^<]+)<\/SignatureValue>/.exec(signed)![1];
+        assertPkcs1Signature(signatureValue, canonicalSignedInfo(signed), publicKey, rsaDigest, digestInfo);
+      });
+
+      it('signs detached data with them, as a PEM or a KeyObject', function () {
+        for (const key of [signingKey, crypto.createPrivateKey(signingKey)]) {
+          const detached = signDetached(message, key, { rsaDigest });
+          assert.strictEqual(detached.signatureAlgorithm, signatureAlgorithm);
+          assert.strictEqual(
+            verifyDetached(message, detached.signature, signatureAlgorithm, publicKey),
+            true
+          );
+          assert.strictEqual(
+            verifyDetached(message.replace('abc', 'abd'), detached.signature, signatureAlgorithm, publicKey),
+            false
+          );
+          assertPkcs1Signature(detached.signature, message, publicKey, rsaDigest, digestInfo);
+        }
+      });
+
+      it('signs the classical half of a hybrid Response with them', function () {
+        const signed = signHybridResponse(buildResponse(buildAssertion()), {
+          classical: { privateKey: signingKey, publicKey, rsaDigest },
+          postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: asset('mldsa65Cert.crt') },
+        });
+        const doc = parseFromString(signed) as unknown as Document;
+        const root = Array.from(doc.documentElement.childNodes).find(
+          (child): child is Element => child.nodeType === 1 && (child as Element).localName === 'Signature'
+        )!;
+        const method = root.getElementsByTagNameNS(
+          'http://www.w3.org/2000/09/xmldsig#',
+          'SignatureMethod'
+        )[0];
+        assert.strictEqual(method.getAttribute('Algorithm'), signatureAlgorithm);
+        const digest = root.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#', 'DigestMethod')[0];
+        assert.strictEqual(digest.getAttribute('Algorithm'), digestAlgorithm);
+        assert(verifyRootSignature(signed, publicKey, null));
+      });
+    });
+  }
+
+  for (const { name, file, type } of [
+    { name: 'an RSA-PSS key', file: 'rsaPssKey.pem', type: 'rsa-pss' },
+    { name: 'an EC key', file: 'ecdsaP384Key.pem', type: 'ec' },
+    { name: 'an ML-DSA key', file: 'mldsa65Key.pem', type: 'ml-dsa-65' },
+  ]) {
+    it(`refuses sha384 and sha512 for ${name}`, function () {
+      for (const rsaDigest of ['sha384', 'sha512'] as const) {
+        const message = `rsaDigest '${rsaDigest}' needs an RSA key, not '${type}'`;
+        assert.throws(() => signingAlgorithmFor(asset(file), { rsaDigest }), { message });
+        assert.throws(() => sign(validXml, asset(file), publicKey, assertionXPath, { rsaDigest }), {
+          message,
+        });
+        assert.throws(() => signDetached('data', asset(file), { rsaDigest }), { message });
+      }
+    });
+
+    it(`ignores sha256 for ${name}`, function () {
+      assert.deepStrictEqual(
+        signingAlgorithmFor(asset(file), { rsaDigest: 'sha256' }),
+        signingAlgorithmFor(asset(file))
+      );
+    });
+  }
+
+  it('refuses a digest it does not know', function () {
+    for (const rsaDigest of ['sha1', 'SHA384', '']) {
+      assert.throws(() => signingAlgorithmFor(signingKey, { rsaDigest: rsaDigest as 'sha256' }), {
+        message: `rsaDigest must be one of sha256, sha384 or sha512, not '${rsaDigest}'`,
+      });
+    }
+  });
+
+  it('refuses sha384 for the classical key of a hybrid Response before signing anything', function () {
+    assert.throws(
+      () =>
+        signHybridResponse(buildResponse(buildAssertion()), {
+          classical: {
+            privateKey: asset('ecdsaP256Key.pem'),
+            publicKey: asset('ecdsaP256Cert.crt'),
+            rsaDigest: 'sha384',
+          },
+          postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: asset('mldsa65Cert.crt') },
+        }),
+      { message: "rsaDigest 'sha384' needs an RSA key, not 'ec'" }
+    );
+  });
+});
+
+describe('minRsaKeyBits', function () {
+  const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+  const assertionXPath = '/*[local-name(.)="Assertion"]';
+
+  it('refuses an RSA key shorter than the minimum', function () {
+    const message = 'Unsupported signing key: RSA key is 2048 bits, under the minimum of 3072';
+    assert.throws(() => signingAlgorithmFor(signingKey, { minRsaKeyBits: 3072 }), { message });
+    assert.throws(() => sign(validXml, signingKey, publicKey, assertionXPath, { minRsaKeyBits: 3072 }), {
+      message,
+    });
+    assert.throws(() => signDetached('data', signingKey, { minRsaKeyBits: 3072 }), { message });
+    assert.throws(() => signingAlgorithmFor(signingKey, { rsaDigest: 'sha384', minRsaKeyBits: 3072 }), {
+      message,
+    });
+  });
+
+  it('refuses an RSA-PSS key shorter than the minimum', function () {
+    assert.throws(() => signingAlgorithmFor(asset('rsaPssKey.pem'), { minRsaKeyBits: 3072 }), {
+      message: 'Unsupported signing key: RSA-PSS key is 2048 bits, under the minimum of 3072',
+    });
+  });
+
+  it('signs with an RSA key of at least the minimum, with the digest rsaDigest names', function () {
+    const key = asset('rsa3072Key.pem');
+    const cert = asset('rsa3072Cert.crt');
+    const signed = sign(validXml, key, cert, assertionXPath, { rsaDigest: 'sha384', minRsaKeyBits: 3072 });
+    assert(
+      signed.includes('<SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"/>')
+    );
+    assert(validateSignature(signed, cert, null));
+    assert(signingAlgorithmFor(signingKey, { minRsaKeyBits: 2048 }));
+  });
+
+  it('does not apply to keys that are not RSA', function () {
+    assert.deepStrictEqual(
+      signingAlgorithmFor(asset('ecdsaP384Key.pem'), { minRsaKeyBits: 3072 }),
+      signingAlgorithmFor(asset('ecdsaP384Key.pem'))
+    );
+  });
+
+  it('refuses a minimum that is not a positive whole number', function () {
+    for (const minRsaKeyBits of [0, -1, 2048.5, Number.NaN]) {
+      assert.throws(() => signingAlgorithmFor(signingKey, { minRsaKeyBits }), {
+        message: `minRsaKeyBits must be a positive whole number, not ${minRsaKeyBits}`,
+      });
+    }
+  });
+});

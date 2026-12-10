@@ -40,6 +40,8 @@ const request = ({
   providerName = 'BoxyHQ',
   signingKey,
   publicKey,
+  rsaDigest,
+  minRsaKeyBits,
 }: SAMLReq): { id: string; request: string } => {
   const id = generateId();
   const date = new Date().toISOString();
@@ -79,7 +81,7 @@ const request = ({
 
   let xml = buildXml(samlReq);
   if (signingKey) {
-    xml = sign(xml, signingKey, publicKey, authnXPath);
+    xml = sign(xml, signingKey, publicKey, authnXPath, { rsaDigest, minRsaKeyBits });
   }
 
   return {

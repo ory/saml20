@@ -15,6 +15,7 @@ import {
 
 const deflateRawAsync = promisify(deflateRaw);
 import { doctypeNotAllowedError } from '../../lib/utils';
+import { validateSignature } from '../../lib/validateSignature';
 
 const request1 = fs.readFileSync('./test/assets/request1.xml').toString();
 const request2 = fs.readFileSync('./test/assets/request2.xml').toString();
@@ -271,5 +272,39 @@ describe('parseSAMLRequest on an empty AuthnRequest element', function () {
     ]) {
       await assert.rejects(parseSAMLRequest(xml, false), { message: "Missing 'Issuer' in SAML Request." });
     }
+  });
+});
+
+describe('request rsaDigest and minRsaKeyBits', function () {
+  // The keys at the top of this file have a certificate Node.js cannot read.
+  const signingKey = fs.readFileSync('./test/assets/certificates/testIdpKey.pem').toString();
+  const publicKey = fs.readFileSync('./test/assets/certificates/testIdpCert.crt').toString();
+  const RSA_SHA256 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256';
+  const RSA_SHA384 = 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384';
+
+  it('signs with RSA-SHA256 by default', function () {
+    const { request: xml } = request({ ssoUrl, entityID, callbackUrl, signingKey, publicKey });
+    assert(xml.includes(`<SignatureMethod Algorithm="${RSA_SHA256}"/>`));
+  });
+
+  it('signs with the digest rsaDigest names', function () {
+    const { request: xml } = request({
+      ssoUrl,
+      entityID,
+      callbackUrl,
+      signingKey,
+      publicKey,
+      rsaDigest: 'sha384',
+    });
+    assert(xml.includes(`<SignatureMethod Algorithm="${RSA_SHA384}"/>`));
+    assert(xml.includes('<DigestMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#sha384"/>'));
+    assert(validateSignature(xml, publicKey, null));
+  });
+
+  it('refuses a key shorter than minRsaKeyBits', function () {
+    assert.throws(
+      () => request({ ssoUrl, entityID, callbackUrl, signingKey, publicKey, minRsaKeyBits: 3072 }),
+      { message: 'Unsupported signing key: RSA key is 2048 bits, under the minimum of 3072' }
+    );
   });
 });

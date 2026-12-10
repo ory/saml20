@@ -1,11 +1,12 @@
 import { SignedXml } from 'xml-crypto';
 import { PubKeyInfo } from './cert';
 import { registerAlgorithms, signingAlgorithmFor, signingContext, XMLDSIG_MORE_2026_NS } from './algorithms';
+import type { SigningKeyOptions } from './algorithms';
 import { ASSERTION_NS } from './constants';
 
 const issuerXPath = `/*[local-name(.)="Issuer" and namespace-uri(.)="${ASSERTION_NS}"]`;
 
-export interface SignOptions {
+export interface SignOptions extends SigningKeyOptions {
   /**
    * The context, a UTF-8 string or bytes of at most 255 octets, to sign an
    * ML-DSA signature with. A non-empty context is written in a
@@ -50,7 +51,7 @@ const sign = (
     throw new Error('Please specify signingKey');
   }
 
-  const { signatureAlgorithm, digestAlgorithm } = signingAlgorithmFor(signingKey);
+  const { signatureAlgorithm, digestAlgorithm } = signingAlgorithmFor(signingKey, options);
   const context = signingContext(signatureAlgorithm, options.signatureContext);
 
   const sig = new SignedXml({
