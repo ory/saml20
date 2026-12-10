@@ -1,6 +1,14 @@
 import { describe, it, before } from 'node:test';
 import assert from 'node:assert';
-import { parseIssuer, validate, createSAMLResponse, WrapError } from '../../lib/response';
+import {
+  parseIssuer,
+  validate,
+  createSAMLResponse,
+  WrapError,
+  SAMLStatusError,
+  MAX_STATUS_CODES,
+  MAX_STATUS_MESSAGE_LENGTH,
+} from '../../lib/response';
 import type { ValidateOptions } from '../../lib/typings';
 import { doctypeNotAllowedError } from '../../lib/utils';
 import saml20 from '../../lib/saml20';
@@ -115,6 +123,66 @@ describe('response.ts', function () {
   it('validate raw response with invalid StatusCode', async function () {
     await assert.rejects(validate(rawResponseAuthnFailed, validateOpts), {
       message: 'Invalid Status Code (AuthnFailed).',
+    });
+  });
+
+  describe('a non-Success status', function () {
+    const withStatus = (status: string) =>
+      buildResponse(signXml(buildAssertion(), ASSERTION_XPATH)).replace(
+        /<samlp:Status>.*<\/samlp:Status>/,
+        `<samlp:Status>${status}</samlp:Status>`
+      );
+    const responder = 'urn:oasis:names:tc:SAML:2.0:status:Responder';
+    const invalidNameIDPolicy = 'urn:oasis:names:tc:SAML:2.0:status:InvalidNameIDPolicy';
+    const nested =
+      `<samlp:StatusCode Value="${responder}">` +
+      `<samlp:StatusCode Value="${invalidNameIDPolicy}"/>` +
+      '</samlp:StatusCode>';
+    const options = { publicKey: testIdpCert, audience: SP, inResponseTo: REQUEST_ID, recipient: ACS };
+
+    const rejection = async (response: string) => {
+      const err = await validate(response, options).then(
+        () => assert.fail('validate accepted a non-Success status'),
+        (err: unknown) => err
+      );
+      assert.ok(err instanceof SAMLStatusError);
+      return err;
+    };
+
+    it('reports every status code and the status message', async function () {
+      const err = await rejection(
+        withStatus(`${nested}<samlp:StatusMessage>No NameID for this user</samlp:StatusMessage>`)
+      );
+
+      assert.strictEqual(err.message, 'Invalid Status Code (Responder).');
+      assert.deepStrictEqual(err.statusCodes, [responder, invalidNameIDPolicy]);
+      assert.strictEqual(err.statusMessage, 'No NameID for this user');
+    });
+
+    it('reports them alike when the response is read through xmlToJs', async function () {
+      const err = await rejection(
+        withStatus(`${nested}<samlp:StatusMessage>No NameID&#xD; for this user</samlp:StatusMessage>`)
+      );
+
+      assert.deepStrictEqual(err.statusCodes, [responder, invalidNameIDPolicy]);
+      assert.strictEqual(err.statusMessage, 'No NameID for this user');
+    });
+
+    it('reports a lone top-level status code without a message', async function () {
+      const err = await rejection(withStatus(`<samlp:StatusCode Value="${responder}"/>`));
+
+      assert.deepStrictEqual(err.statusCodes, [responder]);
+      assert.strictEqual(err.statusMessage, undefined);
+    });
+
+    it('bounds what it reports', async function () {
+      const deep = `<samlp:StatusCode Value="${responder}">`.repeat(20) + '</samlp:StatusCode>'.repeat(20);
+      const err = await rejection(
+        withStatus(`${deep}<samlp:StatusMessage>${'x'.repeat(10_000)}</samlp:StatusMessage>`)
+      );
+
+      assert.strictEqual(err.statusCodes.length, MAX_STATUS_CODES);
+      assert.ok(err.statusMessage!.length <= MAX_STATUS_MESSAGE_LENGTH);
     });
   });
 

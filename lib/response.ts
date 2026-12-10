@@ -425,23 +425,98 @@ const onlyChild = (element: Element | undefined, name: string): Element | undefi
   return found;
 };
 
-const statusCodeError = (statusValue: string | undefined | null): Error | undefined => {
-  const status = statusValue ? statusValue.split(':').pop() : undefined;
+/** The most StatusCode values a SAMLStatusError reports. */
+export const MAX_STATUS_CODES = 5;
 
-  if (status && status !== 'Success') {
-    return new Error(`Invalid Status Code (${status}).`);
+/** The most characters a SAMLStatusError keeps of one StatusCode value. */
+export const MAX_STATUS_CODE_LENGTH = 256;
+
+/** The most characters a SAMLStatusError keeps of the StatusMessage. */
+export const MAX_STATUS_MESSAGE_LENGTH = 1024;
+
+const cut = (value: string, max: number) => {
+  if (value.length <= max) {
+    return value;
+  }
+  const lastCode = value.charCodeAt(max - 1);
+  return value.slice(0, lastCode >= 0xd800 && lastCode <= 0xdbff ? max - 1 : max);
+};
+
+/**
+ * A response whose top-level StatusCode is not Success. The status is read before any signature is
+ * verified, so statusCodes and statusMessage are whatever the sender wrote: report them to operators,
+ * not to end users.
+ */
+export class SAMLStatusError extends Error {
+  /** The StatusCode values as the response gives them, the top-level one first and each nested one after. */
+  readonly statusCodes: string[];
+  readonly statusMessage?: string;
+
+  constructor(statusCodes: string[], statusMessage?: string) {
+    super(`Invalid Status Code (${statusCodes[0].split(':').pop()}).`);
+    this.name = 'SAMLStatusError';
+    this.statusCodes = statusCodes
+      .slice(0, MAX_STATUS_CODES)
+      .map((code) => cut(code, MAX_STATUS_CODE_LENGTH));
+    const message = statusMessage?.trim();
+    if (message) {
+      this.statusMessage = cut(message, MAX_STATUS_MESSAGE_LENGTH);
+    }
+  }
+}
+
+// The StatusCode values, outermost first, and the StatusMessage of a response's Status. The first value
+// is the top-level StatusCode, absent when the response has none.
+type Status = { codes: (string | undefined)[]; message?: string };
+
+const statusCodeError = ({ codes, message }: Status): SAMLStatusError | undefined => {
+  const [top] = codes;
+  const status = top ? top.split(':').pop() : undefined;
+
+  if (top && status && status !== 'Success') {
+    return new SAMLStatusError(codes as string[], message);
   }
   return undefined;
 };
 
+// The one element child of an xmlToJs value, as onlyChild reads one from a document.
+const onlyChildOf = (value: XmlValue | undefined, name: string): XmlValue | undefined => {
+  if (value === undefined || typeof value === 'string' || Array.isArray(value)) {
+    return undefined;
+  }
+  const child = value[name];
+  return Array.isArray(child) ? undefined : child;
+};
+
+const textOf = (value: XmlValue | undefined): string | undefined => {
+  if (typeof value === 'string') {
+    return value;
+  }
+  const text = onlyChildOf(value, '_');
+  return typeof text === 'string' ? text : undefined;
+};
+
+const valueOf = (statusCode: XmlValue | undefined): string | undefined =>
+  getAttribute<string | undefined>(onlyChildOf(statusCode, '@'), 'Value');
+
 // Returns an error for a top-level StatusCode other than Success, or undefined
 // when the status is Success or absent.
-const getStatusCodeErrorOf = (responseObj: XmlNode | null): Error | undefined =>
-  statusCodeError(getAttribute<string | undefined>(responseObj, 'Response.Status.StatusCode.@.Value'));
+const getStatusCodeErrorOf = (responseObj: XmlNode | null): SAMLStatusError | undefined => {
+  const status = onlyChildOf(onlyChildOf(responseObj ?? undefined, 'Response'), 'Status');
+  const codes = [valueOf(onlyChildOf(status, 'StatusCode'))];
+  for (
+    let code = onlyChildOf(onlyChildOf(status, 'StatusCode'), 'StatusCode');
+    codes.length < MAX_STATUS_CODES && valueOf(code) !== undefined;
+    code = onlyChildOf(code, 'StatusCode')
+  ) {
+    codes.push(valueOf(code));
+  }
+  return statusCodeError({ codes, message: textOf(onlyChildOf(status, 'StatusMessage')) });
+};
 
 // getStatusCodeErrorOf for the document parsed from `xml`, read as xmlToJs would: xmlToJs refuses a bare
 // ampersand that the parser lets through, and does not descend into a child element that is not alone.
-const getStatusCodeError = (document: Document, xml: string): Error | undefined => {
+const getStatusCodeError = (document: Document, xml: string): SAMLStatusError | undefined => {
   if (hasBareAmpersand(xml)) {
     const error = new WrapError('An error occurred trying to parse XML assertion.');
     error.inner = new Error('Invalid XML.');
@@ -449,9 +524,31 @@ const getStatusCodeError = (document: Document, xml: string): Error | undefined 
   }
   const root = document.documentElement ?? undefined;
   const response = root && stripPrefix(root.tagName) === 'Response' ? root : undefined;
-  const statusCode = onlyChild(onlyChild(response, 'Status'), 'StatusCode');
+  const status = onlyChild(response, 'Status');
+  const valueOfElement = (statusCode: Element | undefined) =>
+    statusCode?.hasAttribute('Value') ? (statusCode.getAttribute('Value') ?? undefined) : undefined;
 
-  return statusCodeError(statusCode?.hasAttribute('Value') ? statusCode.getAttribute('Value') : undefined);
+  const statusCode = onlyChild(status, 'StatusCode');
+  const codes = [valueOfElement(statusCode)];
+  for (
+    let code = onlyChild(statusCode, 'StatusCode');
+    codes.length < MAX_STATUS_CODES && valueOfElement(code) !== undefined;
+    code = onlyChild(code, 'StatusCode')
+  ) {
+    codes.push(valueOfElement(code));
+  }
+  return statusCodeError({ codes, message: textOfElement(onlyChild(status, 'StatusMessage')) });
+};
+
+// The element's own text and CDATA, joined, as xmlToJs gives it.
+const textOfElement = (element: Element | undefined): string | undefined => {
+  let text = '';
+  for (let node = element?.firstChild; node; node = node.nextSibling) {
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      text += node.nodeValue ?? '';
+    }
+  }
+  return element ? text : undefined;
 };
 
 /*
