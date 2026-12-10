@@ -3,6 +3,7 @@ import { getVersion } from './getVersion';
 import { verifySignature, verifyRootSignature, sanitizeXML } from './validateSignature';
 import { signHybridResponse, verifyPostQuantumSignature } from './hybrid';
 import type { HybridSigningKeys } from './hybrid';
+import type { SigningKeyOptions } from './algorithms';
 import type { ValidateSignatureOptions } from './validateSignature';
 import { decryptXml } from './decrypt';
 import type { EncryptedResponse } from './decrypt';
@@ -535,6 +536,8 @@ const createSAMLResponse = async ({
   ttlInMinutes,
   sessionIndex,
   postQuantum,
+  rsaDigest,
+  minRsaKeyBits,
 }: {
   audience: string;
   issuer: string;
@@ -551,7 +554,10 @@ const createSAMLResponse = async ({
   sessionIndex?: string;
   // An ML-DSA key and certificate to add a hybrid signature to the Response.
   postQuantum?: HybridSigningKeys['postQuantum'];
-}): Promise<string> => {
+  // The hash an RSA privateKey signs with, and the smallest RSA key to sign
+  // with, as for sign(). Both signatures, and the classical half of a hybrid
+  // one, follow them.
+} & SigningKeyOptions): Promise<string> => {
   const clockSkewToleranceMinutes = 5;
   const authDate = new Date();
   const authTimestamp = authDate.toISOString();
@@ -657,17 +663,28 @@ const createSAMLResponse = async ({
 
   const xml = buildXml(nodes, { encoding: 'UTF-8' });
 
-  const signedAssertionXml = sign(xml, privateKey, publicKey, '//*[local-name(.)="Assertion"]');
+  const signingOptions: SigningKeyOptions = { rsaDigest, minRsaKeyBits };
+  const signedAssertionXml = sign(
+    xml,
+    privateKey,
+    publicKey,
+    '//*[local-name(.)="Assertion"]',
+    signingOptions
+  );
 
   if (postQuantum) {
-    return signHybridResponse(signedAssertionXml, { classical: { privateKey, publicKey }, postQuantum });
+    return signHybridResponse(signedAssertionXml, {
+      classical: { privateKey, publicKey, ...signingOptions },
+      postQuantum,
+    });
   }
 
   return sign(
     signedAssertionXml,
     privateKey,
     publicKey,
-    `/*[local-name(.)="Response" and namespace-uri(.)="${PROTOCOL_NS}"]`
+    `/*[local-name(.)="Response" and namespace-uri(.)="${PROTOCOL_NS}"]`,
+    signingOptions
   );
 };
 

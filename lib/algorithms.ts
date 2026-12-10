@@ -64,6 +64,60 @@ const SIGNATURE_CONTEXT_ALGORITHMS: readonly string[] = ML_DSA_PARAMETER_SETS.ma
 const isMlDsa = (type: string | undefined): type is MlDsaParameterSet =>
   (ML_DSA_PARAMETER_SETS as readonly string[]).includes(type ?? '');
 
+/**
+ * Choices about the signing key that the key alone does not settle. Leaving
+ * them out signs as before.
+ */
+export interface SigningKeyOptions {
+  /**
+   * The hash a plain RSA key signs with, as RSASSA-PKCS1-v1_5: `sha256`
+   * (RSA-SHA256, the default), `sha384` (RSA-SHA384) or `sha512`
+   * (RSA-SHA512). The Reference digest follows it. `sha384` and `sha512` are
+   * refused for any other key type, whose key already fixes the hash.
+   */
+  rsaDigest?: 'sha256' | 'sha384' | 'sha512';
+  /**
+   * The smallest RSA or RSA-PSS modulus, in bits, to sign with; a shorter key
+   * is refused. Unset, any size is accepted. Other key types are unaffected.
+   * CNSA 1.0 pairs SHA-384 with RSA keys of at least 3072 bits.
+   */
+  minRsaKeyBits?: number;
+}
+
+const RSA_PKCS1_BY_DIGEST: Record<Digest, string> = {
+  sha256: RSA_SHA256,
+  sha384: RSA_SHA384,
+  sha512: RSA_SHA512,
+};
+
+const RSA_DIGESTS: readonly string[] = Object.keys(RSA_PKCS1_BY_DIGEST);
+
+const checkSigningKeyOptions = (
+  type: string | undefined,
+  details: crypto.AsymmetricKeyDetails | undefined,
+  options: SigningKeyOptions
+) => {
+  const { rsaDigest, minRsaKeyBits } = options;
+  if (rsaDigest !== undefined && !RSA_DIGESTS.includes(rsaDigest)) {
+    throw new Error(`rsaDigest must be one of sha256, sha384 or sha512, not '${rsaDigest}'`);
+  }
+  if (minRsaKeyBits !== undefined && !(Number.isInteger(minRsaKeyBits) && minRsaKeyBits > 0)) {
+    throw new Error(`minRsaKeyBits must be a positive whole number, not ${minRsaKeyBits}`);
+  }
+  if (rsaDigest !== undefined && rsaDigest !== 'sha256' && type !== 'rsa') {
+    throw new Error(`rsaDigest '${rsaDigest}' needs an RSA key, not '${type}'`);
+  }
+  if (minRsaKeyBits !== undefined && (type === 'rsa' || type === 'rsa-pss')) {
+    const bits = details?.modulusLength ?? 0;
+    if (bits < minRsaKeyBits) {
+      const name = type === 'rsa' ? 'RSA' : 'RSA-PSS';
+      throw new Error(
+        `Unsupported signing key: ${name} key is ${bits} bits, under the minimum of ${minRsaKeyBits}`
+      );
+    }
+  }
+};
+
 export interface SigningAlgorithm {
   /** The SignatureMethod Algorithm URI. */
   signatureAlgorithm: string;
@@ -106,17 +160,24 @@ const rsaPssAlgorithm = (details: crypto.AsymmetricKeyDetails | undefined): Sign
 
 /**
  * The signature and digest algorithms used to sign with `key`, a PEM private
- * key. RSA keys sign with RSA-SHA256; RSA-PSS keys sign with RSASSA-PSS on
+ * key. RSA keys sign with RSA-SHA256, or the hash `options.rsaDigest` names;
+ * RSA-PSS keys sign with RSASSA-PSS on
  * the key's hash (SHA-256 when unrestricted); EC keys on P-256, P-384 and
  * P-521 sign with ECDSA and the hash matching the curve; ML-DSA keys sign
- * with ML-DSA. Any other key type throws.
+ * with ML-DSA. Any other key type throws, and so does a key `options` rules
+ * out.
  */
-const signingAlgorithmFor = (key: string | crypto.KeyObject): SigningAlgorithm => {
+const signingAlgorithmFor = (
+  key: string | crypto.KeyObject,
+  options: SigningKeyOptions = {}
+): SigningAlgorithm => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
   const type = keyObject.asymmetricKeyType;
+  checkSigningKeyOptions(type, keyObject.asymmetricKeyDetails, options);
 
   if (type === 'rsa') {
-    return { signatureAlgorithm: RSA_SHA256, digestAlgorithm: DIGEST_URIS.sha256 };
+    const digest = options.rsaDigest ?? 'sha256';
+    return { signatureAlgorithm: RSA_PKCS1_BY_DIGEST[digest], digestAlgorithm: DIGEST_URIS[digest] };
   }
 
   if (type === 'rsa-pss') {
@@ -186,7 +247,9 @@ class RsaSha384Signature implements SignatureAlgorithm {
   getSignature(signedInfo: crypto.BinaryLike, privateKey: crypto.KeyLike): string {
     const data = typeof signedInfo === 'string' ? Buffer.from(signedInfo) : signedInfo;
     const key = asKeyObject(privateKey, crypto.createPrivateKey);
-    return crypto.sign('sha384', data as NodeJS.ArrayBufferView, key).toString('base64');
+    return crypto
+      .sign('sha384', data as NodeJS.ArrayBufferView, { key, padding: crypto.constants.RSA_PKCS1_PADDING })
+      .toString('base64');
   }
 
   verifySignature(material: string, key: crypto.KeyLike, signatureValue: string): boolean {
@@ -351,15 +414,16 @@ const registerAlgorithms = (signed: SignedXml, { context }: { context?: Buffer }
  * Sign `data` outside XML, such as the HTTP-Redirect binding's query string,
  * with the algorithm `signingAlgorithmFor(key)` reports and in the encoding
  * its URI requires. Returns that URI and the base64 signature.
- * `signatureContext` is the ML-DSA context to sign with.
+ * `signatureContext` is the ML-DSA context to sign with; `rsaDigest` and
+ * `minRsaKeyBits` are as for `signingAlgorithmFor`.
  */
 const signDetached = (
   data: string | Buffer,
   key: string | crypto.KeyObject,
-  options: { signatureContext?: string | Buffer } = {}
+  options: { signatureContext?: string | Buffer } & SigningKeyOptions = {}
 ): { signatureAlgorithm: string; signature: string } => {
   const keyObject = typeof key === 'string' ? crypto.createPrivateKey(key) : key;
-  const { signatureAlgorithm } = signingAlgorithmFor(keyObject);
+  const { signatureAlgorithm } = signingAlgorithmFor(keyObject, options);
   const registry = new SignedXml();
   registerAlgorithms(registry, { context: signingContext(signatureAlgorithm, options.signatureContext) });
   const algorithm = new registry.SignatureAlgorithms[signatureAlgorithm]();

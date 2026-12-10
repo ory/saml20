@@ -1413,3 +1413,67 @@ describe('validate() with a hybrid post-quantum signature', function () {
     assert.strictEqual((await validate(response, options(required))).issuer, IDP);
   });
 });
+
+describe('createSAMLResponse rsaDigest and minRsaKeyBits', function () {
+  const audience = 'http://sp.example.com/demo1/metadata.php';
+  const base = {
+    audience,
+    issuer: 'http://idp.example.com/metadata.php',
+    acsUrl: 'http://sp.example.com/demo1/index.php?acs',
+    claims: { email: 'jackson@example.com', raw: { team: 'identity' } },
+    requestId: '_request',
+    privateKey: testIdpPrivateKey,
+    publicKey: testIdpPublicKey,
+  };
+  const methods = (xml: string) =>
+    Array.from(xml.matchAll(/<SignatureMethod Algorithm="([^"]+)"/g), (match) => match[1]);
+
+  it('signs the Assertion and the Response with RSA-SHA256 by default', async function () {
+    assert.deepStrictEqual(methods(await createSAMLResponse(base)), [
+      'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+      'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256',
+    ]);
+  });
+
+  for (const [rsaDigest, uri] of [
+    ['sha384', 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384'],
+    ['sha512', 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha512'],
+  ] as const) {
+    it(`signs both with the ${rsaDigest} rsaDigest names, and the Response validates`, async function () {
+      const response = await createSAMLResponse({ ...base, rsaDigest });
+      assert.deepStrictEqual(methods(response), [uri, uri]);
+      const profile = await validate(response, {
+        audience,
+        publicKey: testIdpPublicKey,
+        allowedSignatureAlgorithms: [uri],
+      });
+      assert.strictEqual(profile.claims.team, 'identity');
+    });
+  }
+
+  it('signs the classical half of a hybrid Response with the digest rsaDigest names', async function () {
+    const asset = (name: string) => fs.readFileSync(`./test/assets/certificates/${name}`).toString();
+    const response = await createSAMLResponse({
+      ...base,
+      rsaDigest: 'sha384',
+      postQuantum: { privateKey: asset('mldsa65Key.pem'), publicKey: asset('mldsa65Cert.crt') },
+    });
+    assert.deepStrictEqual(methods(response).sort(), [
+      'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384',
+      'http://www.w3.org/2001/04/xmldsig-more#rsa-sha384',
+      'http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65',
+    ]);
+    const profile = await validate(response, {
+      audience,
+      publicKey: testIdpPublicKey,
+      postQuantum: { publicKey: asset('mldsa65Cert.crt') },
+    });
+    assert.strictEqual(profile.claims.team, 'identity');
+  });
+
+  it('refuses a key shorter than minRsaKeyBits', async function () {
+    await assert.rejects(createSAMLResponse({ ...base, minRsaKeyBits: 3072 }), {
+      message: 'Unsupported signing key: RSA key is 2048 bits, under the minimum of 3072',
+    });
+  });
+});

@@ -116,6 +116,6 @@ export type {
   DecodeBase64Options,
 };
 
-export type { SigningAlgorithm, VerifyDetachedOptions } from './algorithms';
+export type { SigningAlgorithm, SigningKeyOptions, VerifyDetachedOptions } from './algorithms';
 export type { SignOptions } from './sign';
 export type { HybridSigningKeys, PostQuantumOptions } from './hybrid';

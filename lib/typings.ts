@@ -1,7 +1,9 @@
 import type { ValidateSignatureOptions } from './validateSignature';
 import type { PostQuantumOptions } from './hybrid';
+import type { SigningKeyOptions } from './algorithms';
 
-export interface SAMLReq {
+// `rsaDigest` and `minRsaKeyBits` apply when signingKey is set, as for sign().
+export interface SAMLReq extends SigningKeyOptions {
   ssoUrl?: string;
   entityID: string;
   callbackUrl: string;

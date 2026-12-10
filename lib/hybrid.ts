@@ -9,6 +9,7 @@ import {
   signingContext,
   SIGNATURE_CONTEXT_ALGORITHMS,
 } from './algorithms';
+import type { SigningKeyOptions } from './algorithms';
 import { certToPEM, PubKeyInfo } from './cert';
 import { ASSERTION_NS, PROTOCOL_NS, XMLDSIG_NS } from './constants';
 import { sign, writeSignatureContext } from './sign';
@@ -64,8 +65,11 @@ export class RootSignaturesFilter implements CanonicalizationOrTransformationAlg
 }
 
 export interface HybridSigningKeys {
-  /** The key and certificate of the root signature, which every verifier checks. */
-  classical: { privateKey: string; publicKey: string };
+  /**
+   * The key and certificate of the root signature, which every verifier
+   * checks. `rsaDigest` and `minRsaKeyBits` are as for `sign()`.
+   */
+  classical: { privateKey: string; publicKey: string } & SigningKeyOptions;
   /** An ML-DSA key and certificate. `signatureContext` is as for `sign()`. */
   postQuantum: { privateKey: string; publicKey: string; signatureContext?: string | Buffer };
 }
@@ -131,13 +135,16 @@ const signHybridResponse = (xml: string, keys: HybridSigningKeys): string => {
     throw new Error('samlp:Extensions already holds a Signature');
   }
 
+  const { privateKey: classicalKey, publicKey: classicalCert, ...classicalOptions } = keys.classical;
   const { privateKey, publicKey, signatureContext } = keys.postQuantum;
   const { signatureAlgorithm, digestAlgorithm } = signingAlgorithmFor(privateKey);
   if (!SIGNATURE_CONTEXT_ALGORITHMS.includes(signatureAlgorithm)) {
     throw new Error('postQuantum.privateKey must be an ML-DSA key');
   }
   if (
-    SIGNATURE_CONTEXT_ALGORITHMS.includes(signingAlgorithmFor(keys.classical.privateKey).signatureAlgorithm)
+    SIGNATURE_CONTEXT_ALGORITHMS.includes(
+      signingAlgorithmFor(classicalKey, classicalOptions).signatureAlgorithm
+    )
   ) {
     throw new Error('classical.privateKey must not be an ML-DSA key');
   }
@@ -171,7 +178,7 @@ const signHybridResponse = (xml: string, keys: HybridSigningKeys): string => {
     location: { reference: EXTENSIONS_XPATH, action: 'append' },
   });
 
-  return sign(sig.getSignedXml(), keys.classical.privateKey, keys.classical.publicKey, RESPONSE_XPATH);
+  return sign(sig.getSignedXml(), classicalKey, classicalCert, RESPONSE_XPATH, classicalOptions);
 };
 
 /**
