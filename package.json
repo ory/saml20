@@ -54,7 +54,7 @@
     "xpath": "0.1.0"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@types/xml-encryption": "1.2.4",
     "oxlint": "1.97.0",
     "prettier": "3.10.2",
