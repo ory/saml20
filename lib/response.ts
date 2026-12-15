@@ -243,8 +243,12 @@ const reportEncryption = ({
   options: ValidateOptions;
   signatureOptions: ValidateSignatureOptions;
 }): AssertionEncryption | undefined => {
-  // The signed content held the ciphertext the assertion was decrypted from.
+  // The signed content held the ciphertext the assertion was decrypted from,
+  // unless another assertion in it was the one read.
   if (signedEncrypted) {
+    if (signedEncrypted.assertionCount !== 1) {
+      return undefined;
+    }
     return {
       dataAlgorithm: signedEncrypted.dataAlgorithm,
       keyTransportAlgorithm: signedEncrypted.keyTransportAlgorithm,

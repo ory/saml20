@@ -178,6 +178,16 @@ describe('validate reportEncryption', function () {
     }
   });
 
+  it('nor when the response signature covers both and only signed ciphertext is decrypted', async function () {
+    const both = buildResponse(
+      signXml(buildAssertion({ id: '_plain' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '') +
+        (await encrypted(buildAssertion({ id: '_encrypted' })))
+    );
+    const profile = await validate(signXml(both, RESPONSE_XPATH), options({ decryptSignedOnly: true }));
+    assert.strictEqual(profile.assertionId, '_plain');
+    assert.strictEqual(profile.encryption, undefined);
+  });
+
   it("verifyRootSignature checks the root element's signature, whichever other one comes first", function () {
     const xml = signXml(buildResponse(signedAssertion()), RESPONSE_XPATH);
     assert.match(verifySignature(xml, testIdpCert, undefined)!, /^<saml:Assertion/);
