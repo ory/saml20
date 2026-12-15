@@ -151,6 +151,8 @@ const encryptedAssertionsOf = (xml: unknown) =>
     xml
   ) as Node[];
 
+const hasEncryptedAssertion = (xml: Document): boolean => encryptedAssertionsOf(xml).length >= 1;
+
 // `parsed` is entireXML already parsed; it is only read, never changed.
 const decryptXml = (
   entireXML: string,
@@ -179,4 +181,4 @@ const decryptXml = (
   return { assertion: entireXML, decrypted: false };
 };
 
-export { decryptXml };
+export { decryptXml, hasEncryptedAssertion };
