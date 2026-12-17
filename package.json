@@ -59,7 +59,7 @@
     "oxlint": "1.97.0",
     "prettier": "3.10.2",
     "release-it": "21.2.0",
-    "tsx": "4.23.15",
+    "tsx": "4.23.16",
     "typescript": "7.0.2"
   },
   "overrides": {},
