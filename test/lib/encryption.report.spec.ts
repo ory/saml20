@@ -178,6 +178,16 @@ describe('validate reportEncryption', function () {
     }
   });
 
+  it('nor when the response signature covers both and only signed ciphertext is decrypted', async function () {
+    const both = buildResponse(
+      signXml(buildAssertion({ id: '_plain' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '') +
+        (await encrypted(buildAssertion({ id: '_encrypted' })))
+    );
+    const profile = await validate(signXml(both, RESPONSE_XPATH), options({ decryptSignedOnly: true }));
+    assert.strictEqual(profile.assertionId, '_plain');
+    assert.strictEqual(profile.encryption, undefined);
+  });
+
   it("verifyRootSignature checks the root element's signature, whichever other one comes first", function () {
     const xml = signXml(buildResponse(signedAssertion()), RESPONSE_XPATH);
     assert.match(verifySignature(xml, testIdpCert, undefined)!, /^<saml:Assertion/);
@@ -256,5 +266,55 @@ describe('validate reportEncryption', function () {
     const xml = (await encryptThenSign(buildAssertion())).replace(/(<saml:Issuer>)/, '$1x');
     await assert.rejects(validate(xml, options()));
     await assert.rejects(validate(xml, options({ reportEncryption: undefined })));
+  });
+});
+
+describe('validate decryptSignedOnly', function () {
+  const signedOnly = (extra: Record<string, unknown> = {}) => options({ decryptSignedOnly: true, ...extra });
+  const unsigned = { message: 'Invalid assertion signature.' };
+  // Decrypting with this key fails, so a rejection for the signature shows nothing was decrypted.
+  const withoutTheKey = signedOnly({ privateKey: otherKey });
+
+  it('validates a response signed over the ciphertext', async function () {
+    const profile = await validate(await encryptThenSign(buildAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
+    assert.strictEqual(profile.encryption?.signaturePlacement, 'response');
+  });
+
+  it('validates one whose assertion is signed too', async function () {
+    const profile = await validate(await encryptThenSign(signedAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
+  });
+
+  it('rejects a response signed before its assertion was encrypted, without decrypting', async function () {
+    const xml = await signThenEncrypt(buildAssertion());
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
+  });
+
+  it('rejects a signed assertion in an unsigned response, without decrypting', async function () {
+    const xml = buildResponse(await encrypted(signedAssertion()));
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
+  });
+
+  it('rejects a response signature by an untrusted key, without decrypting', async function () {
+    const xml = await encryptThenSign(signedAssertion(), (xml) =>
+      sign(xml, otherKey, otherCert, RESPONSE_XPATH)
+    );
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+  });
+
+  it('rejects a ciphertext changed after the response was signed, without decrypting', async function () {
+    const xml = (await encryptThenSign(buildAssertion())).replace(
+      /(<e:CipherValue>)(.)/g,
+      (_, tag, first) => `${tag}${first === 'A' ? 'B' : 'A'}`
+    );
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+  });
+
+  it('leaves a response without an encrypted assertion as it is', async function () {
+    const profile = await validate(buildResponse(signedAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
   });
 });

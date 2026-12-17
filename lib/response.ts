@@ -5,7 +5,7 @@ import { signHybridResponse, verifyPostQuantumSignature } from './hybrid';
 import type { HybridSigningKeys } from './hybrid';
 import type { SigningKeyOptions } from './algorithms';
 import type { ValidateSignatureOptions } from './validateSignature';
-import { decryptXml } from './decrypt';
+import { decryptXml, hasEncryptedAssertion } from './decrypt';
 import type { EncryptedResponse } from './decrypt';
 import { select } from 'xpath';
 import saml20 from './saml20';
@@ -119,33 +119,42 @@ const validate = async (
   // parseFromString reports a multi-rooted document as multiRootedXMLError.
   const document = parsedDocument ?? (parseFromString(rawAssertion) as unknown as Document);
 
-  const {
-    assertion: decryptedResponse,
-    decrypted: decAssertion,
-    encrypted,
-  } = decryptXml(rawAssertion, options, document);
-  rawAssertion = decryptedResponse;
+  let signedXml: string | null;
+  let encrypted: EncryptedResponse | undefined;
 
-  // Stop on a non-Success status. Carrying on would run signature checks and,
-  // worse, the caller's replay validator, which may record the assertion as
-  // used even though the response is rejected here.
-  const statusError = readsAsParsed(rawAssertion, decAssertion)
-    ? getStatusCodeError(document, rawAssertion)
-    : getStatusCodeErrorOf(xmlToJs(rawAssertion));
-  if (statusError) {
-    throw statusError;
-  }
+  if (options.decryptSignedOnly && hasEncryptedAssertion(document)) {
+    signedXml = signedCiphertext(
+      originalAssertion,
+      document.documentElement.getAttribute('ID') ?? undefined,
+      options,
+      signatureOptions
+    );
+    const statusError = signedXml ? getStatusCodeErrorOf(xmlToJs(signedXml)) : undefined;
+    if (statusError) {
+      throw statusError;
+    }
+  } else {
+    const decryptedResponse = decryptXml(rawAssertion, options, document);
+    const decAssertion = decryptedResponse.decrypted;
+    rawAssertion = decryptedResponse.assertion;
+    encrypted = decryptedResponse.encrypted;
 
-  let signedXml = checkSignature(
-    rawAssertion,
-    options,
-    signatureOptions,
-    decAssertion ? undefined : document
-  );
+    // Stop on a non-Success status. Carrying on would run signature checks and,
+    // worse, the caller's replay validator, which may record the assertion as
+    // used even though the response is rejected here.
+    const statusError = readsAsParsed(rawAssertion, decAssertion)
+      ? getStatusCodeError(document, rawAssertion)
+      : getStatusCodeErrorOf(xmlToJs(rawAssertion));
+    if (statusError) {
+      throw statusError;
+    }
 
-  if (decAssertion && !signedXml) {
-    // try the fallback verification where signature has been generated on the encrypted SAML by some IdPs (like OpenAthens)
-    signedXml = checkSignature(originalAssertion, options, signatureOptions, document);
+    signedXml = checkSignature(rawAssertion, options, signatureOptions, decAssertion ? undefined : document);
+
+    if (decAssertion && !signedXml) {
+      // try the fallback verification where signature has been generated on the encrypted SAML by some IdPs (like OpenAthens)
+      signedXml = checkSignature(originalAssertion, options, signatureOptions, document);
+    }
   }
 
   if (!signedXml) {
@@ -234,8 +243,12 @@ const reportEncryption = ({
   options: ValidateOptions;
   signatureOptions: ValidateSignatureOptions;
 }): AssertionEncryption | undefined => {
-  // The signed content held the ciphertext the assertion was decrypted from.
+  // The signed content held the ciphertext the assertion was decrypted from,
+  // unless another assertion in it was the one read.
   if (signedEncrypted) {
+    if (signedEncrypted.assertionCount !== 1) {
+      return undefined;
+    }
     return {
       dataAlgorithm: signedEncrypted.dataAlgorithm,
       keyTransportAlgorithm: signedEncrypted.keyTransportAlgorithm,
@@ -264,29 +277,38 @@ const reportEncryption = ({
 // Called through this object so tests can make it fail.
 export const encryptionReporting = { report: reportEncryption };
 
-const rootSignatureCoversCiphertext = (
+// The Response as its own signature covers it, encrypted assertion included, or null when that signature
+// does not verify over the response as received.
+const signedCiphertext = (
   original: string,
   responseId: string | undefined,
   options: ValidateOptions,
   signatureOptions: ValidateSignatureOptions
-): boolean => {
+): string | null => {
   let signed: string | null;
   try {
     signed = verifyRootSignature(original, options.publicKey, options.thumbprint, signatureOptions);
   } catch {
-    return false;
+    return null;
   }
   const root = signed ? parseFromString(signed)?.documentElement : undefined;
   if (!root || !responseId || root.localName !== 'Response' || root.getAttribute('ID') !== responseId) {
-    return false;
+    return null;
   }
   const covering = select(
     "/*[local-name(.)='Response']/*[local-name(.)='EncryptedAssertion']",
     // @ts-expect-error missing Node properties are not needed
     root.ownerDocument
   ) as Node[];
-  return covering.length > 0;
+  return covering.length > 0 ? signed : null;
 };
+
+const rootSignatureCoversCiphertext = (
+  original: string,
+  responseId: string | undefined,
+  options: ValidateOptions,
+  signatureOptions: ValidateSignatureOptions
+): boolean => signedCiphertext(original, responseId, options, signatureOptions) !== null;
 
 // The ML-DSA signature leaves out the root signatures, so a hybrid Response
 // also needs the classical signature over the Response itself.
