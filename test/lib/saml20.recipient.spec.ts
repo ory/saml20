@@ -19,6 +19,7 @@ const cert = fs.readFileSync('./test/assets/certificates/testIdpCert.crt').toStr
 const AUDIENCE = 'https://sp.jackson.example/saml';
 const ACS_A = 'https://sp.jackson.example/api/oauth/saml/provider-a';
 const ACS_B = 'https://sp.jackson.example/api/oauth/saml/provider-b';
+const ACS_C = 'https://sp.jackson.example/api/oauth/saml/provider-c';
 
 interface Confirmation {
   // Recipient attribute; null omits it.
@@ -240,11 +241,16 @@ describe('saml20: recipient binding', () => {
     });
 
     it('rejects when no candidate is named', async () => {
-      await expectInvalidRecipient(build(), [ACS_B, 'https://sp.jackson.example/api/oauth/saml/provider-c']);
+      await expectInvalidRecipient(build(), [ACS_B, ACS_C]);
     });
 
-    it('rejects a signed Destination and Recipient that name different candidates', async () => {
+    it('accepts a signed Destination and Recipient that name different candidates', async () => {
       const signed = build({ signResponse: true, destination: ACS_B, recipients: [ACS_A] });
+      await expectAccepted(signed, [ACS_A, ACS_B]);
+    });
+
+    it('rejects a signed Destination outside the list even if the Recipient is listed', async () => {
+      const signed = build({ signResponse: true, destination: ACS_C, recipients: [ACS_A] });
       await expectInvalidRecipient(signed, [ACS_A, ACS_B]);
     });
 
