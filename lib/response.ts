@@ -121,18 +121,15 @@ const validate = async (
 
   let signedXml: string | null;
   let encrypted: EncryptedResponse | undefined;
+  const signedAsReceived = !!options.decryptSignedOnly && hasEncryptedAssertion(document);
 
-  if (options.decryptSignedOnly && hasEncryptedAssertion(document)) {
+  if (signedAsReceived) {
     signedXml = signedCiphertext(
       originalAssertion,
       document.documentElement.getAttribute('ID') ?? undefined,
       options,
       signatureOptions
     );
-    const statusError = signedXml ? getStatusCodeErrorOf(xmlToJs(signedXml)) : undefined;
-    if (statusError) {
-      throw statusError;
-    }
   } else {
     const decryptedResponse = decryptXml(rawAssertion, options, document);
     const decAssertion = decryptedResponse.decrypted;
@@ -176,6 +173,15 @@ const validate = async (
     }
   }
 
+  // With decryptSignedOnly, the only signed content that is decrypted is the response as received.
+  if (
+    options.decryptSignedOnly &&
+    !signedAsReceived &&
+    hasEncryptedAssertion(parseFromString(signedXml) as unknown as Document)
+  ) {
+    throw new Error('Invalid assertion signature.');
+  }
+
   // signedXml is either: Assertion or Response XML
   // in the case of Response XML, we have to handle the Responses with the encrypted SAML Responses
   // so let's use the previous helper function to decrypt response once again (if it is one)
@@ -186,6 +192,12 @@ const validate = async (
   });
 
   const assertionObj = xmlToJs(decryptedSignedXml); // this is our assertion object
+
+  // The signed content can be a Response other than the one whose status was read above.
+  const signedStatusError = getStatusCodeErrorOf(assertionObj);
+  if (signedStatusError) {
+    throw signedStatusError;
+  }
 
   const { assertion, signed } = parseResponseAndVersion(assertionObj);
 
