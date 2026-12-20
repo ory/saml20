@@ -105,6 +105,10 @@ export interface ValidateOptions extends ValidateSignatureOptions {
   // A response whose assertion and response are both signed costs one more
   // signature verification; every other response costs nothing extra.
   reportEncryption?: boolean;
+  // Decrypt an EncryptedAssertion only once the Response's own signature
+  // verifies over the response as received. A response that is not signed, or
+  // whose signature verifies only after decryption, is rejected undecrypted.
+  decryptSignedOnly?: boolean;
   // Verify the ML-DSA signature of a hybrid Response (see signHybridResponse).
   // When set, an ML-DSA signature that is present must verify, whether or not
   // it is required. When unset, only the classical signature is checked.

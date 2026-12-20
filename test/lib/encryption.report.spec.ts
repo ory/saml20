@@ -178,6 +178,43 @@ describe('validate reportEncryption', function () {
     }
   });
 
+  it('nor when the response signature covers both and only signed ciphertext is decrypted', async function () {
+    const both = buildResponse(
+      signXml(buildAssertion({ id: '_plain' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '') +
+        (await encrypted(buildAssertion({ id: '_encrypted' })))
+    );
+    const profile = await validate(signXml(both, RESPONSE_XPATH), options({ decryptSignedOnly: true }));
+    assert.strictEqual(profile.assertionId, '_plain');
+    assert.strictEqual(profile.encryption, undefined);
+  });
+
+  for (const [name, lead] of [
+    ['white space', '\n'],
+    ['a comment', '<!--lead-->'],
+  ]) {
+    it(`nor when ${name} comes before the encrypted one's root element`, async function () {
+      const both = buildResponse(
+        signXml(buildAssertion({ id: '_plain' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '') +
+          (await encrypted(lead + buildAssertion({ id: '_encrypted' })))
+      );
+      for (const extra of [{}, { decryptSignedOnly: true }]) {
+        const profile = await validate(signXml(both, RESPONSE_XPATH), options(extra));
+        assert.strictEqual(profile.assertionId, '_plain');
+        assert.strictEqual(profile.encryption, undefined);
+      }
+    });
+
+    it(`reads an encrypted assertion with ${name} before its root element`, async function () {
+      const xml = await encryptThenSign(lead + buildAssertion());
+      assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
+    });
+  }
+
+  it('rejects an encrypted assertion that does not hold an assertion', async function () {
+    const xml = await encryptThenSign('<saml:Advice xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"/>');
+    await assert.rejects(validate(xml, options()), { message: 'Undefined Encryption Assertion.' });
+  });
+
   it("verifyRootSignature checks the root element's signature, whichever other one comes first", function () {
     const xml = signXml(buildResponse(signedAssertion()), RESPONSE_XPATH);
     assert.match(verifySignature(xml, testIdpCert, undefined)!, /^<saml:Assertion/);
@@ -256,5 +293,98 @@ describe('validate reportEncryption', function () {
     const xml = (await encryptThenSign(buildAssertion())).replace(/(<saml:Issuer>)/, '$1x');
     await assert.rejects(validate(xml, options()));
     await assert.rejects(validate(xml, options({ reportEncryption: undefined })));
+  });
+});
+
+describe('validate a signed response nested in an unsigned one', function () {
+  const REQUESTER = 'urn:oasis:names:tc:SAML:2.0:status:Requester';
+
+  it('stops on the status of the signed response, before the replay validator', async function () {
+    const nested = signXml(
+      buildResponse(buildAssertion({ id: '_nested' }), REQUESTER).replace(
+        'ID="_response-1"',
+        'ID="_response-nested"'
+      ),
+      RESPONSE_XPATH
+    ).replace(/^<\?xml[^>]*>/, '');
+    const xml = buildResponse('').replace('</samlp:Response>', `${nested}</samlp:Response>`);
+    let replayChecks = 0;
+    const assertionReplayValidator = () => {
+      replayChecks++;
+      return false;
+    };
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      await assert.rejects(validate(xml, options({ assertionReplayValidator, ...extra })), {
+        name: 'SAMLStatusError',
+      });
+    }
+    assert.strictEqual(replayChecks, 0);
+  });
+});
+
+describe('validate decryptSignedOnly', function () {
+  const signedOnly = (extra: Record<string, unknown> = {}) => options({ decryptSignedOnly: true, ...extra });
+  const unsigned = { message: 'Invalid assertion signature.' };
+  // Decrypting with this key fails, so a rejection for the signature shows nothing was decrypted.
+  const withoutTheKey = signedOnly({ privateKey: otherKey });
+
+  it('validates a response signed over the ciphertext', async function () {
+    const profile = await validate(await encryptThenSign(buildAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
+    assert.strictEqual(profile.encryption?.signaturePlacement, 'response');
+  });
+
+  it('validates one whose assertion is signed too', async function () {
+    const profile = await validate(await encryptThenSign(signedAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
+  });
+
+  it('rejects a response signed before its assertion was encrypted, without decrypting', async function () {
+    const xml = await signThenEncrypt(buildAssertion());
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
+  });
+
+  it('rejects a signed assertion in an unsigned response, without decrypting', async function () {
+    const xml = buildResponse(await encrypted(signedAssertion()));
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
+  });
+
+  it('rejects a response signature by an untrusted key, without decrypting', async function () {
+    const xml = await encryptThenSign(signedAssertion(), (xml) =>
+      sign(xml, otherKey, otherCert, RESPONSE_XPATH)
+    );
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+  });
+
+  it('rejects a ciphertext changed after the response was signed, without decrypting', async function () {
+    const xml = (await encryptThenSign(buildAssertion())).replace(
+      /(<e:CipherValue>)(.)/g,
+      (_, tag, first) => `${tag}${first === 'A' ? 'B' : 'A'}`
+    );
+    await assert.rejects(validate(xml, withoutTheKey), unsigned);
+  });
+
+  const nestedIn = (outerInner: string, nested: string) =>
+    buildResponse(outerInner).replace(
+      '</samlp:Response>',
+      `${nested.replace(/^<\?xml[^>]*>/, '').replace('ID="_response-1"', 'ID="_response-nested"')}</samlp:Response>`
+    );
+  const signNested = (response: string) =>
+    signXml(response.replace('ID="_response-1"', 'ID="_response-nested"'), RESPONSE_XPATH);
+
+  it('rejects a signed response nested in an unsigned one, without decrypting', async function () {
+    const nested = signNested(buildResponse(await encrypted(buildAssertion({ id: '_nested' }))));
+    for (const outerInner of ['', await encrypted(buildAssertion({ id: '_outer' }))]) {
+      const xml = nestedIn(outerInner, nested);
+      await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    }
+    assert.strictEqual((await validate(nestedIn('', nested), options())).assertionId, '_nested');
+  });
+
+  it('leaves a response without an encrypted assertion as it is', async function () {
+    const profile = await validate(buildResponse(signedAssertion()), signedOnly());
+    assert.strictEqual(profile.assertionId, '_assertion-1');
   });
 });

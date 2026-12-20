@@ -131,10 +131,14 @@ const assertion = (xml: Document, encryptedAssertions: Node[], options: DecryptO
   const described = options.reportEncryption
     ? attempt(() => encryptionReport.describe(xml, encryptedAssertions[0] as Element))
     : undefined;
-  const assertionNode = parseFromString(decrypted);
+  // The root element, not the first node: white space or a comment may come before it.
+  const assertionNode = parseFromString(decrypted)?.documentElement;
+  if (assertionNode?.localName !== 'Assertion') {
+    throw new Error('Undefined Encryption Assertion.');
+  }
   xml.documentElement.removeChild(encryptedAssertions[0]);
   // @ts-expect-error missing Node properties are not needed
-  xml.documentElement.appendChild(assertionNode!.childNodes[0]);
+  xml.documentElement.appendChild(assertionNode);
 
   const encrypted =
     described &&
@@ -150,6 +154,8 @@ const encryptedAssertionsOf = (xml: unknown) =>
     // @ts-expect-error missing Node properties are not needed
     xml
   ) as Node[];
+
+const hasEncryptedAssertion = (xml: Document): boolean => encryptedAssertionsOf(xml).length >= 1;
 
 // `parsed` is entireXML already parsed; it is only read, never changed.
 const decryptXml = (
@@ -179,4 +185,4 @@ const decryptXml = (
   return { assertion: entireXML, decrypted: false };
 };
 
-export { decryptXml };
+export { decryptXml, hasEncryptedAssertion };
