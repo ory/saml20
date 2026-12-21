@@ -58,7 +58,7 @@
     "@types/xml-encryption": "1.2.4",
     "oxlint": "1.98.0",
     "prettier": "3.10.3",
-    "release-it": "21.2.0",
+    "release-it": "21.3.0",
     "tsx": "4.23.16",
     "typescript": "7.0.2"
   },
