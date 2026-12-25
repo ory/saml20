@@ -56,7 +56,7 @@
   "devDependencies": {
     "@types/node": "26.6.12",
     "@types/xml-encryption": "1.2.4",
-    "oxlint": "1.98.0",
+    "oxlint": "1.99.0",
     "prettier": "3.10.3",
     "release-it": "21.2.0",
     "tsx": "4.23.16",
