@@ -189,6 +189,23 @@ describe('validate reportEncryption', function () {
     assert.strictEqual(profile.encryption, undefined);
   });
 
+  it('reads the plaintext assertion of a signed response, though only the encrypted one is signed', async function () {
+    const both = signXml(
+      buildResponse(
+        buildAssertion({ id: '_plain' }) +
+          (await encrypted(
+            signXml(buildAssertion({ id: '_encrypted' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '')
+          ))
+      ),
+      RESPONSE_XPATH
+    );
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      const profile = await validate(both, options(extra));
+      assert.strictEqual(profile.assertionId, '_plain');
+      assert.strictEqual(profile.encryption, undefined);
+    }
+  });
+
   for (const [name, lead] of [
     ['white space', '\n'],
     ['a comment', '<!--lead-->'],
