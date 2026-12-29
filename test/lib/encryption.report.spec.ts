@@ -339,7 +339,7 @@ describe('validate decryptSignedOnly', function () {
     assert.strictEqual(profile.assertionId, '_assertion-1');
   });
 
-  it('reads the signed values of the assertion when it is signed too', async function () {
+  it('checks the Recipient of a signed assertion, not the Destination of its signed response', async function () {
     const xml = signXml(
       buildResponse(await encrypted(signedAssertion())).replace(
         `Destination="${ACS}"`,
