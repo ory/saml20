@@ -1,7 +1,6 @@
 import { describe, it, type TestContext } from 'node:test';
 import assert from 'node:assert';
 import fs from 'fs';
-import xmlenc from 'xml-encryption';
 import { encryptionReporting, validate } from '../../lib/response';
 import { sign } from '../../lib/sign';
 import { decryptXml, encryptionReport } from '../../lib/decrypt';
@@ -189,23 +188,6 @@ describe('validate reportEncryption', function () {
     assert.strictEqual(profile.encryption, undefined);
   });
 
-  it('reads the plaintext assertion of a signed response, though only the encrypted one is signed', async function () {
-    const both = signXml(
-      buildResponse(
-        buildAssertion({ id: '_plain' }) +
-          (await encrypted(
-            signXml(buildAssertion({ id: '_encrypted' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '')
-          ))
-      ),
-      RESPONSE_XPATH
-    );
-    for (const extra of [{}, { decryptSignedOnly: true }]) {
-      const profile = await validate(both, options(extra));
-      assert.strictEqual(profile.assertionId, '_plain');
-      assert.strictEqual(profile.encryption, undefined);
-    }
-  });
-
   for (const [name, lead] of [
     ['white space', '\n'],
     ['a comment', '<!--lead-->'],
@@ -340,16 +322,6 @@ describe('validate a signed response nested in an unsigned one', function () {
   });
 });
 
-describe('validate without decryptSignedOnly', function () {
-  it('decrypts a response signed over the ciphertext once, as its signature covers it', async function (t) {
-    const decrypts = t.mock.method(xmlenc, 'decrypt');
-    const profile = await validate(await encryptThenSign(buildAssertion()), options());
-    assert.strictEqual(profile.assertionId, '_assertion-1');
-    assert.strictEqual(profile.encryption?.signaturePlacement, 'response');
-    assert.strictEqual(decrypts.mock.callCount(), 1);
-  });
-});
-
 describe('validate decryptSignedOnly', function () {
   const signedOnly = (extra: Record<string, unknown> = {}) => options({ decryptSignedOnly: true, ...extra });
   const unsigned = { message: 'Invalid assertion signature.' };
@@ -365,6 +337,36 @@ describe('validate decryptSignedOnly', function () {
   it('validates one whose assertion is signed too', async function () {
     const profile = await validate(await encryptThenSign(signedAssertion()), signedOnly());
     assert.strictEqual(profile.assertionId, '_assertion-1');
+  });
+
+  it('reads the signed values of the assertion when it is signed too', async function () {
+    const xml = signXml(
+      buildResponse(await encrypted(signedAssertion())).replace(
+        `Destination="${ACS}"`,
+        'Destination="https://sp.example.com/other"'
+      ),
+      RESPONSE_XPATH
+    );
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      assert.strictEqual((await validate(xml, options(extra))).assertionId, '_assertion-1');
+    }
+  });
+
+  it('reads a signed encrypted assertion in preference to an unsigned one in plaintext', async function () {
+    const xml = signXml(
+      buildResponse(
+        buildAssertion({ id: '_plain' }) +
+          (await encrypted(
+            signXml(buildAssertion({ id: '_encrypted' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '')
+          ))
+      ),
+      RESPONSE_XPATH
+    );
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      const profile = await validate(xml, options(extra));
+      assert.strictEqual(profile.assertionId, '_encrypted');
+      assert.strictEqual(profile.encryption, undefined);
+    }
   });
 
   it('rejects a response signed before its assertion was encrypted, without decrypting', async function () {

@@ -119,20 +119,19 @@ const validate = async (
   // parseFromString reports a multi-rooted document as multiRootedXMLError.
   const document = parsedDocument ?? (parseFromString(rawAssertion) as unknown as Document);
 
+  let signedXml: string | null = null;
   let encrypted: EncryptedResponse | undefined;
-  const holdsCiphertext = hasEncryptedAssertion(document);
-  // A Response signature that covers the ciphertext is verified before anything is decrypted.
-  let signedXml: string | null = holdsCiphertext
-    ? signedCiphertext(
-        originalAssertion,
-        document.documentElement.getAttribute('ID') ?? undefined,
-        options,
-        signatureOptions
-      )
-    : null;
-  const signedAsReceived = signedXml !== null;
+  const needsCoveringSignature = !!options.decryptSignedOnly && hasEncryptedAssertion(document);
+  const signedAsReceived =
+    needsCoveringSignature &&
+    rootSignatureCoversCiphertext(
+      originalAssertion,
+      document.documentElement.getAttribute('ID') ?? undefined,
+      options,
+      signatureOptions
+    );
 
-  if (!signedAsReceived && !(options.decryptSignedOnly && holdsCiphertext)) {
+  if (signedAsReceived || !needsCoveringSignature) {
     const decryptedResponse = decryptXml(rawAssertion, options, document);
     const decAssertion = decryptedResponse.decrypted;
     rawAssertion = decryptedResponse.assertion;
