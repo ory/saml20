@@ -339,6 +339,36 @@ describe('validate decryptSignedOnly', function () {
     assert.strictEqual(profile.assertionId, '_assertion-1');
   });
 
+  it('checks the Recipient of a signed assertion, not the Destination of its signed response', async function () {
+    const xml = signXml(
+      buildResponse(await encrypted(signedAssertion())).replace(
+        `Destination="${ACS}"`,
+        'Destination="https://sp.example.com/other"'
+      ),
+      RESPONSE_XPATH
+    );
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      assert.strictEqual((await validate(xml, options(extra))).assertionId, '_assertion-1');
+    }
+  });
+
+  it('reads a signed encrypted assertion in preference to an unsigned one in plaintext', async function () {
+    const xml = signXml(
+      buildResponse(
+        buildAssertion({ id: '_plain' }) +
+          (await encrypted(
+            signXml(buildAssertion({ id: '_encrypted' }), ASSERTION_XPATH).replace(/^<\?xml[^>]*>/, '')
+          ))
+      ),
+      RESPONSE_XPATH
+    );
+    for (const extra of [{}, { decryptSignedOnly: true }]) {
+      const profile = await validate(xml, options(extra));
+      assert.strictEqual(profile.assertionId, '_encrypted');
+      assert.strictEqual(profile.encryption, undefined);
+    }
+  });
+
   it('rejects a response signed before its assertion was encrypted, without decrypting', async function () {
     const xml = await signThenEncrypt(buildAssertion());
     await assert.rejects(validate(xml, withoutTheKey), unsigned);
@@ -356,6 +386,7 @@ describe('validate decryptSignedOnly', function () {
       sign(xml, otherKey, otherCert, RESPONSE_XPATH)
     );
     await assert.rejects(validate(xml, withoutTheKey), unsigned);
+    assert.strictEqual((await validate(xml, options())).assertionId, '_assertion-1');
   });
 
   it('rejects a ciphertext changed after the response was signed, without decrypting', async function () {
